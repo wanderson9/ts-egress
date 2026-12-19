@@ -189,7 +189,7 @@ export function Dashboard() {
             onConfirm={save}
           >
             Enabled services will be public. Removed or disabled services stop accepting new proxied
-            requests; existing connections may continue.
+            requests and end active streams.
             {originalRoutes.current.some(
               (old) =>
                 old.basicAuth &&

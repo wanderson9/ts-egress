@@ -54,9 +54,10 @@ type Server struct {
 	routesPath    string
 	mu            sync.Mutex
 	credentialsMu sync.Mutex // Serializes validation/issuance with password changes/revocation.
-	sessions      map[string]session
-	nextLogin     time.Time
-	setupToken    string
+	sessions           map[string]session
+	nextLogin          time.Time
+	nextPasswordChange time.Time
+	setupToken         string
 }
 
 func New(store *Store, runtime Runtime, g *gateway.Gateway, routesPath string) *Server {
@@ -136,10 +137,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "GET" && r.URL.Path == "/api/setup/session" {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"claimed": s.store.Get().PasswordHash != "", "authenticated": private || s.authenticated(r), "tailnet": private})
-		return
-	}
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	// Seal is persistent: a process restart or temporary tailnet outage must not
@@ -280,6 +277,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "change password from the local console", http.StatusForbidden)
 				return
 			}
+			s.mu.Lock()
+			if time.Now().Before(s.nextPasswordChange) {
+				s.mu.Unlock()
+				http.Error(w, "try again shortly", http.StatusTooManyRequests)
+				return
+			}
+			s.nextPasswordChange = time.Now().Add(time.Second)
+			s.mu.Unlock()
 			var body struct {
 				Current string `json:"current"`
 				Next    string `json:"next"`

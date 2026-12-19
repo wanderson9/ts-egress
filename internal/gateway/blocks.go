@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -27,20 +28,23 @@ type Blocks struct {
 	lengths []int
 }
 
+// ErrInvalidBlock indicates a client validation or block-list capacity error.
+var ErrInvalidBlock = errors.New("invalid block")
+
 func parseBlock(value string) (netip.Prefix, error) {
 	if strings.Contains(value, "/") {
 		prefix, err := netip.ParsePrefix(value)
 		if err != nil || prefix.Addr().Is4In6() {
-			return netip.Prefix{}, errors.New("invalid client IP or range")
+			return netip.Prefix{}, fmt.Errorf("%w: invalid client IP or range", ErrInvalidBlock)
 		}
 		if (prefix.Addr().Is4() && prefix.Bits() < minBlockBitsIPv4) || (prefix.Addr().Is6() && prefix.Bits() < minBlockBitsIPv6) {
-			return netip.Prefix{}, errors.New("block range is too broad; use at least /8 for IPv4 or /32 for IPv6")
+			return netip.Prefix{}, fmt.Errorf("%w: block range is too broad; use at least /8 for IPv4 or /32 for IPv6", ErrInvalidBlock)
 		}
 		return prefix.Masked(), nil
 	}
 	ip, err := netip.ParseAddr(value)
 	if err != nil || ip.Zone() != "" {
-		return netip.Prefix{}, errors.New("invalid client IP or range")
+		return netip.Prefix{}, fmt.Errorf("%w: invalid client IP or range", ErrInvalidBlock)
 	}
 	ip = ip.Unmap()
 	return netip.PrefixFrom(ip, ip.BitLen()), nil
@@ -124,7 +128,7 @@ func (b *Blocks) Set(value string, blocked bool) error {
 		return nil
 	}
 	if blocked && len(b.entries) >= 10000 {
-		return errors.New("maximum 10000 blocked IPs")
+		return fmt.Errorf("%w: maximum 10000 blocked IPs", ErrInvalidBlock)
 	}
 	next := make(map[netip.Prefix]bool, len(b.entries)+1)
 	for k, v := range b.entries {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -31,6 +32,9 @@ func (g *Gateway) AdminOrigin(path, host, origin string, identify Identity) http
 	return g.AdminWithSetup(path, host, origin, identify, nil)
 }
 func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, settings http.Handler) http.Handler {
+	return g.AdminWithHost(path, func() (string, string) { return host, origin }, identify, settings)
+}
+func (g *Gateway) AdminWithHost(path string, target func() (host, origin string), identify Identity, settings http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/version", ui.VersionInfo)
 	mux.HandleFunc("GET /settings", func(w http.ResponseWriter, r *http.Request) { ui.Serve(w, r, "settings") })
@@ -60,7 +64,8 @@ func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, s
 		mux.Handle("POST /api/setup/password", wrapped)
 	}
 	validMutation := func(r *http.Request) bool {
-		if r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-TS-Egress") != "1" {
+		origin, _ := r.Context().Value(adminOriginKey{}).(string)
+		if origin == "" || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-TS-Egress") != "1" {
 			return false
 		}
 		access, ok := r.Context().Value(adminAccessKey{}).(adminAccess)
@@ -94,7 +99,11 @@ func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, s
 			return
 		}
 		if err := g.Blocks.Set(body.IP, body.Blocked); err != nil {
-			http.Error(w, "could not save IP block: "+err.Error(), 500)
+			if errors.Is(err, ErrInvalidBlock) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "could not save IP block: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -306,6 +315,7 @@ func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, s
 		ui.Serve(w, r, "dashboard")
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, origin := target()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -314,7 +324,7 @@ func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, s
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		ui.SetSecurityPolicy(w)
-		if r.Host != host {
+		if host == "" || r.Host != host {
 			http.Error(w, "invalid host", 403)
 			return
 		}
@@ -328,7 +338,7 @@ func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, s
 			return
 		}
 		access := adminAccess{actor: who}
-		ctx := context.WithValue(context.WithValue(r.Context(), actorKey{}, who), adminAccessKey{}, access)
+		ctx := context.WithValue(context.WithValue(context.WithValue(r.Context(), actorKey{}, who), adminAccessKey{}, access), adminOriginKey{}, origin)
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && r.Header.Get("Origin") != origin {
 			http.Error(w, "invalid request origin", http.StatusForbidden)
 			return
@@ -352,3 +362,4 @@ func hasDomain(routes []Route, domain string) bool {
 }
 
 type actorKey struct{}
+type adminOriginKey struct{}

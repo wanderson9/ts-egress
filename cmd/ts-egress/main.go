@@ -47,6 +47,7 @@ type runtime struct {
 	status        setup.Status
 	starting      bool
 	admin         *http.Server
+	domain        string
 	done          chan struct{}
 	setup         *setup.Server
 	newNode       func() tailnetNode
@@ -99,6 +100,7 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 				rt.status.State = "stopped"
 			}
 			rt.admin = nil
+			rt.domain = ""
 		}
 		rt.mu.Unlock()
 		close(done)
@@ -237,11 +239,34 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		}
 		return login, nil
 	}
-	admin := server(rt.gateway.AdminWithSetup(filepath.Join(rt.stateDir, "routes.json"), domain, "https://"+domain, identify, rt.setup.Tailnet()))
+	currentHost := func() (string, string) {
+		rt.mu.RLock()
+		d := rt.domain
+		rt.mu.RUnlock()
+		if d != "" {
+			return d, "https://" + d
+		}
+		ctx, cancel := context.WithTimeout(attemptCtx, 3*time.Second)
+		defer cancel()
+		st, err := lc.Status(ctx)
+		if err == nil && st.BackendState == "Running" && len(st.CertDomains) > 0 && st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled {
+			d = st.CertDomains[0]
+			rt.mu.Lock()
+			if rt.attempt == attempt {
+				rt.domain = d
+				rt.status.AdminURL = "https://" + d
+			}
+			rt.mu.Unlock()
+			return d, "https://" + d
+		}
+		return "", ""
+	}
+	admin := server(rt.gateway.AdminWithHost(filepath.Join(rt.stateDir, "routes.json"), currentHost, identify, rt.setup.Tailnet()))
 	admin.ReadTimeout = 15 * time.Second
 	admin.WriteTimeout = 30 * time.Second
 	rt.mu.Lock()
 	rt.admin = admin
+	rt.domain = domain
 	rt.status.AdminURL = "https://" + domain
 	rt.mu.Unlock()
 	if err := rt.store.Seal(); err != nil {
@@ -330,7 +355,9 @@ func (rt *runtime) Logout(ctx context.Context) (logoutErr error) {
 	rt.mu.Lock()
 	rt.status.State = "needs-login"
 	rt.status.AuthURL = ""
+	rt.status.AdminURL = ""
 	rt.status.Error = ""
+	rt.domain = ""
 	rt.mu.Unlock()
 	// Request a fresh authorization URL now so the local console can offer a
 	// single-click sign-in instead of requiring a second request.
@@ -367,9 +394,20 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 	switch st.BackendState {
 	case "NeedsLogin":
 		v.State = "needs-login"
+		v.AdminURL = ""
 	case "Running":
 		if v.State != "error" {
 			v.State = "connected"
+		}
+		if len(st.CertDomains) > 0 && st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled {
+			domain := st.CertDomains[0]
+			v.AdminURL = "https://" + domain
+			rt.mu.Lock()
+			if rt.admin != nil {
+				rt.domain = domain
+				rt.status.AdminURL = v.AdminURL
+			}
+			rt.mu.Unlock()
 		}
 	default:
 		v.State = "connecting"
@@ -439,7 +477,7 @@ func peerAddress(peers map[key.NodePublic]*ipnstate.PeerStatus, host string) (st
 		}
 		for _, ip := range peer.TailscaleIPs {
 			if host == ip.String() {
-				return address, nil
+				return ip.String(), nil
 			}
 		}
 		if strings.EqualFold(host, strings.Split(full, ".")[0]) {
@@ -614,6 +652,8 @@ func run() error {
 	tlsConfig.MinVersion = tls.VersionTLS12
 	tlsConfig.GetCertificate = certificate
 	plain := server(manager.HTTPHandler(http.HandlerFunc(g.Redirect)))
+	plain.ReadTimeout = 15 * time.Second
+	plain.WriteTimeout = 15 * time.Second
 	secure := server(gateway.IdleTimeout(g.Admission.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !store.Get().AcceptTerms {
 			gateway.ErrorPage(w, r, http.StatusServiceUnavailable)
@@ -657,13 +697,20 @@ func run() error {
 	rt.mu.RUnlock()
 	shutdown, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+	var wg sync.WaitGroup
 	for _, s := range []*http.Server{local, plain, secure, admin} {
-		if s != nil {
-			if err := s.Shutdown(shutdown); err != nil {
-				s.Close()
-			}
+		if s == nil {
+			continue
 		}
+		wg.Add(1)
+		go func(srv *http.Server) {
+			defer wg.Done()
+			if err := srv.Shutdown(shutdown); err != nil {
+				srv.Close()
+			}
+		}(s)
 	}
+	wg.Wait()
 	// Start/connect can still be unwinding; wait before accessing the node.
 	rt.Disconnect()
 	rt.mu.RLock()

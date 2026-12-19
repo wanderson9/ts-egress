@@ -75,6 +75,34 @@ func TestBlockAPIRequiresIdentityAndOrigin(t *testing.T) {
 	}
 }
 
+func TestBlockAPIStatusCodes(t *testing.T) {
+	g := New((&net.Dialer{}).DialContext)
+	var err error
+	g.Blocks, err = OpenBlocks(filepath.Join(t.TempDir(), "blocked-ips.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := g.Admin("unused", "egress.ts.net", func(context.Context, string) (string, error) { return "admin", nil })
+	send := func(ip string) int {
+		r := httptest.NewRequest("PUT", "https://egress.ts.net/api/blocks", strings.NewReader(`{"ip":"`+ip+`","blocked":true}`))
+		r.Header.Set("Origin", "https://egress.ts.net")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-TS-Egress", "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, bad := range []string{"not-an-ip", "0.0.0.0/0"} {
+		if code := send(bad); code != http.StatusBadRequest {
+			t.Fatalf("%q: got status %d, want 400", bad, code)
+		}
+	}
+	g.Blocks.path = filepath.Join(t.TempDir(), "missing", "blocks.json")
+	if code := send("1.1.1.1"); code != http.StatusInternalServerError {
+		t.Fatalf("persistence failure: got status %d, want 500", code)
+	}
+}
+
 func TestSettingsPageRequiresIdentity(t *testing.T) {
 	g := New((&net.Dialer{}).DialContext)
 	for _, actor := range []string{"", "admin"} {

@@ -38,6 +38,8 @@ type Geo struct {
 	cancel   context.CancelFunc
 }
 
+const maxGeoRetryAfter = 24 * time.Hour
+
 func NewGeo(dir string) *Geo {
 	ctx, cancel := context.WithCancel(context.Background())
 	g := &Geo{cache: map[string]Country{}, pending: map[string]bool{}, path: filepath.Join(dir, "geo-quota.json"), client: &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, endpoint: "https://ipwho.is/", healthy: true, ctx: ctx, cancel: cancel}
@@ -210,11 +212,14 @@ func (g *Geo) lookup(ctx context.Context, ip string) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == 429 {
-		delay := 24 * time.Hour
+		delay := maxGeoRetryAfter
 		if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
 			delay = time.Duration(seconds) * time.Second
 		} else if date, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && date.After(time.Now()) {
 			delay = time.Until(date)
+		}
+		if delay > maxGeoRetryAfter {
+			delay = maxGeoRetryAfter
 		}
 		g.mu.Lock()
 		g.quota.BlockedUntil = time.Now().Add(delay)

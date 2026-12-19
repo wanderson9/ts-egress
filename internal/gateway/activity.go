@@ -117,41 +117,39 @@ func (a *Activity) Snapshot(domain string) SiteActivity {
 	var tracked Totals
 	clients := map[netip.Addr]ClientActivity{}
 	epoch := time.Now().Unix() / 300
-	for i := range a.shards {
-		s := &a.shards[i]
-		s.mu.Lock()
-		if s.lastExpiry != epoch {
-			s.lastExpiry = epoch
-			for j := range s.buckets {
-				b := &s.buckets[j]
-				if b.sites != nil && b.epoch <= epoch-activityBuckets {
-					s.records -= len(b.clients)
-					*b = bucket{}
-				}
+	s := &a.shards[shardFor(domain)]
+	s.mu.Lock()
+	if s.lastExpiry != epoch {
+		s.lastExpiry = epoch
+		for j := range s.buckets {
+			b := &s.buckets[j]
+			if b.sites != nil && b.epoch <= epoch-activityBuckets {
+				s.records -= len(b.clients)
+				*b = bucket{}
 			}
 		}
-		for _, b := range s.buckets {
-			result.Totals.add(b.sites[domain])
-			for key, total := range b.clients {
-				if key.domain != domain {
-					continue
-				}
-				c := clients[key.ip]
-				c.Totals.add(total)
-				if b.last[key] > c.LastSeen {
-					c.LastSeen = b.last[key]
-				}
-				if key.ip.IsValid() {
-					c.IP = key.ip.String()
-				} else {
-					c.IP = "Other / untracked IPs"
-					result.Limited = true
-				}
-				clients[key.ip] = c
-			}
-		}
-		s.mu.Unlock()
 	}
+	for _, b := range s.buckets {
+		result.Totals.add(b.sites[domain])
+		for key, total := range b.clients {
+			if key.domain != domain {
+				continue
+			}
+			c := clients[key.ip]
+			c.Totals.add(total)
+			if b.last[key] > c.LastSeen {
+				c.LastSeen = b.last[key]
+			}
+			if key.ip.IsValid() {
+				c.IP = key.ip.String()
+			} else {
+				c.IP = "Other / untracked IPs"
+				result.Limited = true
+			}
+			clients[key.ip] = c
+		}
+	}
+	s.mu.Unlock()
 	for _, c := range clients {
 		tracked.add(c.Totals)
 		result.Clients = append(result.Clients, c)

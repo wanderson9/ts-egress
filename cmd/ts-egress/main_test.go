@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -317,5 +318,86 @@ func TestConnectAdoptsAuthorizingAccountBeforeDashboard(t *testing.T) {
 				t.Fatalf("admins: %+v", got)
 			}
 		})
+	}
+}
+
+func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
+	var state atomic.Value
+	state.Store(&ipnstate.Status{
+		BackendState:   "Running",
+		CertDomains:    []string{"old.tail.ts.net"},
+		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true},
+	})
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/localapi/v0/logout":
+			state.Store(&ipnstate.Status{BackendState: "NeedsLogin"})
+			w.WriteHeader(http.StatusNoContent)
+		case "/localapi/v0/login-interactive":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			json.NewEncoder(w).Encode(state.Load())
+		}
+	}))
+	defer api.Close()
+	lc := &local.Client{Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, api.Listener.Addr().String())
+	}}
+	var starts, closes atomic.Int32
+	g := gateway.New((&net.Dialer{}).DialContext)
+	var err error
+	g.Blocks, err = gateway.OpenBlocks(t.TempDir() + "/blocked-ips.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := &runtime{
+		ctx:     context.Background(),
+		ts:      &readyNode{failingNode{&starts, &closes}, lc},
+		gateway: g,
+		admin:   &http.Server{},
+		domain:  "old.tail.ts.net",
+		status:  setup.Status{State: "connected", AdminURL: "https://old.tail.ts.net"},
+	}
+	currentHost := func() (string, string) {
+		rt.mu.RLock()
+		d := rt.domain
+		rt.mu.RUnlock()
+		if d == "" {
+			return "", ""
+		}
+		return d, "https://" + d
+	}
+	h := g.AdminWithHost("unused", currentHost, func(context.Context, string) (string, error) { return "admin@example.com", nil }, nil)
+	if err := rt.Logout(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if st := rt.Status(context.Background()); st.AdminURL != "" {
+		t.Fatalf("stale AdminURL after logout: %q", st.AdminURL)
+	}
+	state.Store(&ipnstate.Status{
+		BackendState:   "Running",
+		CertDomains:    []string{"new.tail.ts.net"},
+		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true},
+	})
+	if st := rt.Status(context.Background()); st.AdminURL != "https://new.tail.ts.net" {
+		t.Fatalf("AdminURL not refreshed: %q", st.AdminURL)
+	}
+	for _, tc := range []struct {
+		host, origin string
+		want         int
+	}{
+		{"old.tail.ts.net", "https://old.tail.ts.net", http.StatusForbidden},
+		{"new.tail.ts.net", "https://old.tail.ts.net", http.StatusForbidden},
+		{"new.tail.ts.net", "https://new.tail.ts.net", http.StatusNoContent},
+	} {
+		r := httptest.NewRequest(http.MethodPut, "https://"+tc.host+"/api/blocks", strings.NewReader(`{"ip":"203.0.113.10","blocked":true}`))
+		r.Header.Set("Origin", tc.origin)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-TS-Egress", "1")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("host=%s origin=%s: got %d, want %d (%s)", tc.host, tc.origin, w.Code, tc.want, w.Body.String())
+		}
 	}
 }

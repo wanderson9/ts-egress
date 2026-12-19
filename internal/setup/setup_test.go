@@ -543,3 +543,20 @@ func TestTailnetLogout(t *testing.T) {
 		t.Fatal("tailnet logout did not run", rt.logouts.Load())
 	}
 }
+
+func TestPasswordChangeRateLimited(t *testing.T) {
+	s, _, _ := fixture(t)
+	claimed := request(s, "POST", "/api/setup/claim", claimBody(s, "initial long password"), nil)
+	if claimed.Code != http.StatusNoContent {
+		t.Fatalf("claim failed: %d %s", claimed.Code, claimed.Body.String())
+	}
+	cookie := claimed.Result().Cookies()[0]
+	first := request(s, "POST", "/api/setup/password", `{"current":"wrong password","next":"replacement long password"}`, cookie)
+	if first.Code != http.StatusBadRequest {
+		t.Fatalf("first wrong password: got %d, want 400", first.Code)
+	}
+	second := request(s, "POST", "/api/setup/password", `{"current":"wrong password","next":"replacement long password"}`, cookie)
+	if second.Code != http.StatusTooManyRequests {
+		t.Fatalf("second immediate attempt: got %d, want 429", second.Code)
+	}
+}

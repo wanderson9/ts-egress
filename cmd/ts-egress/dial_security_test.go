@@ -82,3 +82,20 @@ func TestPeerAddressRejectsAmbiguousShortNames(t *testing.T) {
 		t.Fatalf("unknown peer resolved to %s", got)
 	}
 }
+
+func TestPeerAddressRespectsExplicitIPv6(t *testing.T) {
+	v4 := "100.100.1.2"
+	v6 := "fd7a:115c:a1e0::2"
+	peers := map[key.NodePublic]*ipnstate.PeerStatus{
+		key.NewNode().Public(): {
+			DNSName:      "dual.mine.ts.net.",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr(v4), netip.MustParseAddr(v6)},
+		},
+	}
+	if got, err := peerAddress(peers, v6); err != nil || got != v6 {
+		t.Fatalf("explicit IPv6 resolved to %q, %v; want %q", got, err, v6)
+	}
+	if got, err := peerAddress(peers, v4); err != nil || got != v4 {
+		t.Fatalf("explicit IPv4 resolved to %q, %v; want %q", got, err, v4)
+	}
+}
