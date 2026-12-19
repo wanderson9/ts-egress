@@ -20,7 +20,7 @@ Save as `compose.yaml`:
 ```yaml
 services:
   ts-egress:
-    image: ghcr.io/wanderson9/ts-egress:v0.2.2
+    image: ghcr.io/wanderson9/ts-egress:v0.2.3
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"
@@ -175,4 +175,4 @@ Report security vulnerabilities privately as described in [SECURITY.md](SECURITY
 docker compose up -d --build
 ```
 
-For native development, install Go 1.27.3+ and Node.js 24, then run `make build`. Run `make check` for the test suite.
+For native development, install Go 1.27.5+ and Node.js 24, then run `make build`. Run `make check` for the test suite.

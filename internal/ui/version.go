@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const Version = "v0.2.2"
+const Version = "v0.2.3"
 const Repository = "https://github.com/wanderson9/ts-egress"
 
 var releases = struct {
