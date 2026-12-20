@@ -15,7 +15,7 @@ COPY . .
 COPY --from=frontend /src/internal/ui/dist ./internal/ui/dist
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /ts-egress ./cmd/ts-egress
 
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && addgroup -g 10001 egress && adduser -D -u 10001 -G egress egress && mkdir /data && chown egress:egress /data
 COPY --from=build /ts-egress /usr/local/bin/ts-egress
 USER 10001:10001
