@@ -12,7 +12,11 @@ import (
 
 func enrolledStore(t *testing.T) *setup.Store {
 	t.Helper()
-	dir := t.TempDir()
+	return enrolledStoreAt(t, t.TempDir())
+}
+
+func enrolledStoreAt(t *testing.T, dir string) *setup.Store {
+	t.Helper()
 	s, err := setup.Open(dir)
 	if err != nil {
 		t.Fatal(err)

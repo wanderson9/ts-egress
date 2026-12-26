@@ -8,12 +8,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netns"
 	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/tailcfg"
@@ -21,6 +22,7 @@ import (
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"ts-egress/internal/setup"
 )
 
 type loopbackSTUN struct{}
@@ -64,11 +66,11 @@ func TestLocalTailnet(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	start := func(name string) (*tsnet.Server, *ipnstate.Status) {
+	start := func(name, dir string) (*tsnet.Server, *ipnstate.Status) {
 		t.Helper()
 		s := &tsnet.Server{
 			ControlURL: control.HTTPTestServer.URL, Hostname: name,
-			Dir: t.TempDir(), Store: new(mem.Store), Ephemeral: true, UserLogf: logger.Discard,
+			Dir: dir, UserLogf: logger.Discard,
 		}
 		t.Cleanup(func() { s.Close() })
 		st, err := s.Up(ctx)
@@ -80,7 +82,7 @@ func TestLocalTailnet(t *testing.T) {
 		control.UpdateNode(n)
 		return s, st
 	}
-	app, backend := start("backend")
+	app, backend := start("backend", t.TempDir())
 	ln, err := app.Listen("tcp", ":8080")
 	if err != nil {
 		t.Fatal(err)
@@ -89,8 +91,32 @@ func TestLocalTailnet(t *testing.T) {
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 
-	node, _ := start("gateway")
-	rt := &runtime{ctx: ctx, ts: node, store: enrolledStore(t)}
+	dir := t.TempDir()
+	enrolledStoreAt(t, dir)
+	nodeDir := filepath.Join(dir, "tailscale")
+	first, before := start("gateway", nodeDir)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(filepath.Join(nodeDir, "tailscaled.state"))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected private node state: %v, %v", info, err)
+	}
+	// Reopen the same on-disk node after the application's startup checks.
+	lock, err := setup.LockState(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lock.Close() })
+	store, err := setup.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, after := start("gateway", nodeDir)
+	if before.Self.ID == "" || before.Self.ID != after.Self.ID || control.NumNodes() != 2 {
+		t.Fatal("restart registered a different gateway")
+	}
+	rt := &runtime{ctx: ctx, ts: node, store: store}
 	t.Cleanup(func() { rt.retireConnections(nil) })
 	lc, err := node.LocalClient()
 	if err != nil {
