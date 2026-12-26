@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -89,7 +91,12 @@ func TestLocalTailnet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "service response") })}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != "app.example.com" || r.Header.Get("Authorization") != "" || r.Header.Get("Tailscale-User-Login") != "" {
+			t.Error("backend received an unexpected host or client credentials")
+		}
+		io.WriteString(w, "service response")
+	})}
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 
@@ -148,6 +155,8 @@ func TestLocalTailnet(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt.gateway = gateway.New(nil)
+	rt.gateway.DialPeer = rt.dialPeer
+	t.Cleanup(rt.gateway.CloseIdleConnections)
 	rt.setup = setup.New(store, rt)
 	rt.admin = server(rt.gateway.AdminWithHost(filepath.Join(dir, "routes.json"),
 		func() (string, string) { return rt.adminHost(ctx, lc) },
@@ -194,6 +203,8 @@ func TestLocalTailnet(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkAdmin(http.StatusOK, login)
+	id := string(backend.Self.ID)
+	checkPublic := publishTestService(t, ctx, rt.gateway, client, id)
 	// A tagged service can receive traffic, but has no human login.
 	peer := control.Node(backend.Self.PublicKey)
 	peer.Tags = []string{"tag:app"}
@@ -203,20 +214,8 @@ func TestLocalTailnet(t *testing.T) {
 		return err == nil && st.Peer[peer.Key] != nil && st.Peer[peer.Key].Tags != nil
 	})
 	checkAdmin(http.StatusForbidden, "")
-	id := string(backend.Self.ID)
-	tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return rt.dialPeer(ctx, id, network, addr)
-	}}
-	defer tr.CloseIdleConnections()
-	req, _ := http.NewRequestWithContext(ctx, "GET", "http://backend:8080/", nil)
-	res, err := tr.RoundTrip(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if body, err := io.ReadAll(res.Body); err != nil || string(body) != "service response" {
-		t.Fatalf("bad response: %q, %v", body, err)
-	}
+	checkPublic(false, http.StatusUnauthorized)
+	checkPublic(true, http.StatusOK)
 	// Simulate a device transferred to an external network with the same
 	// address. Both service routing and the named login must lose access.
 	peer = control.Node(backend.Self.PublicKey)
@@ -229,12 +228,65 @@ func TestLocalTailnet(t *testing.T) {
 	})
 	checkAdmin(http.StatusForbidden, "")
 	rt.retireConnections(rt.Status(ctx).Peers)
-	if resp, err := tr.RoundTrip(req.Clone(ctx)); err == nil {
-		resp.Body.Close()
-		t.Fatal("service connection reused after device became ineligible")
-	}
+	checkPublic(true, http.StatusBadGateway)
 	if c, err := rt.dialPeer(ctx, id, "tcp", net.JoinHostPort(backend.TailscaleIPs[0].String(), "8080")); err == nil {
 		c.Close()
 		t.Fatal("shared-in device retained service access")
 	}
+}
+
+// Migrate a legacy service through the authorized dashboard. The public client
+// has no Tailscale access and trusts only the local httptest TLS certificate.
+func publishTestService(t *testing.T, ctx context.Context, g *gateway.Gateway, dashboard http.RoundTripper, id string) func(bool, int) {
+	t.Helper()
+	route := gateway.Route{Domain: "app.example.com", Upstream: "http://backend:8080", Enabled: true}
+	g.Replace([]gateway.Route{route})
+	public := httptest.NewTLSServer(gateway.IdleTimeout(gateway.NewAdmission(512).Middleware(g)))
+	t.Cleanup(public.Close)
+	client := public.Client()
+	client.Transport.(*http.Transport).TLSClientConfig.ServerName = route.Domain
+	checkPublic := func(auth bool, want int) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "GET", public.URL+"/api/setup/status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = route.Domain
+		req.Header.Set("Tailscale-User-Login", "spoofed@example.com")
+		if auth {
+			req.SetBasicAuth(route.BasicAuthUser, route.BasicAuthPassword)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want || (want == http.StatusOK && string(body) != "service response") {
+			t.Fatalf("public service returned %d, want %d (%v)", resp.StatusCode, want, err)
+		}
+	}
+	checkPublic(false, http.StatusNotFound)
+	route.PeerID, route.BasicAuthUser, route.BasicAuthPassword = id, "visitor", "local test password"
+	payload, err := json.Marshal([]gateway.Route{route})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(ctx, "PUT", "http://gateway.example.ts.net/api/routes", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Origin", "https://gateway.example.ts.net")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TS-Egress", "1")
+	req.Header.Set("If-Match", strconv.FormatUint(g.Revision(), 10))
+	resp, err := dashboard.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("saving the selected device returned %d", resp.StatusCode)
+	}
+	return checkPublic
 }
