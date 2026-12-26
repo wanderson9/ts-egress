@@ -19,13 +19,14 @@ import (
 )
 
 type Status struct {
-	State    string `json:"state"`
-	AuthURL  string `json:"authURL,omitempty"`
-	AdminURL string `json:"adminURL,omitempty"`
-	Error    string `json:"error,omitempty"`
-	Peers    []Peer `json:"peers"`
-	MagicDNS bool   `json:"magicDNS"`
-	HTTPS    bool   `json:"https"`
+	State     string     `json:"state"`
+	KeyExpiry *time.Time `json:"keyExpiry,omitempty"`
+	AuthURL   string     `json:"authURL,omitempty"`
+	AdminURL  string     `json:"adminURL,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Peers     []Peer     `json:"peers"`
+	MagicDNS  bool       `json:"magicDNS"`
+	HTTPS     bool       `json:"https"`
 }
 type Peer struct {
 	Name   string   `json:"name"`
@@ -48,12 +49,12 @@ func (s *Server) Tailnet() http.Handler {
 }
 
 type Server struct {
-	store         *Store
-	runtime       Runtime
-	gateway       *gateway.Gateway
-	routesPath    string
-	mu            sync.Mutex
-	credentialsMu sync.Mutex // Serializes validation/issuance with password changes/revocation.
+	store              *Store
+	runtime            Runtime
+	gateway            *gateway.Gateway
+	routesPath         string
+	mu                 sync.Mutex
+	credentialsMu      sync.Mutex // Serializes validation/issuance with password changes/revocation.
 	sessions           map[string]session
 	nextLogin          time.Time
 	nextPasswordChange time.Time
@@ -234,6 +235,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.runtime.Connect()
 			w.WriteHeader(http.StatusAccepted)
 		case r.Method == "POST" && r.URL.Path == "/api/setup/reauthenticate":
+			if private || !s.store.Get().Connect {
+				http.Error(w, "use the configured local console", 403)
+				return
+			}
 			runtime, ok := s.runtime.(interface{ Reauthenticate(context.Context) error })
 			if !ok {
 				http.Error(w, "reauthentication unavailable", 503)
@@ -266,6 +271,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			settings, revision := s.store.Snapshot()
 			w.Header().Set("ETag", `"`+strconv.FormatUint(revision, 10)+`"`)
 			st := s.runtime.Status(r.Context())
+			if private {
+				st.AuthURL = ""
+			}
 			if !private && settings.TailnetOnly {
 				settings.Admins = nil
 				settings.Email = ""

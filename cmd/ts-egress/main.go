@@ -122,10 +122,8 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 			return &tsnet.Server{
 				Dir:      filepath.Join(rt.stateDir, "tailscale"),
 				Hostname: rt.store.Get().Hostname,
-				UserLogf: func(format string, args ...any) {
-					msg := fmt.Sprintf(format, args...)
-					slog.Info("tailscale", "message", msg)
-				},
+				// tsnet prints interactive authorization URLs here by default.
+				UserLogf: func(string, ...any) {},
 			}
 		}
 	}
@@ -153,37 +151,12 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		fail(err)
 		return
 	}
-	// Poll status while Up waits so the browser can show the official login URL.
-	pollCtx, cancel := context.WithCancel(attemptCtx)
-	defer cancel()
-	go func() {
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		for {
-			select {
-			case <-pollCtx.Done():
-				return
-			case <-tick.C:
-				st, err := lc.Status(pollCtx)
-				if err == nil {
-					rt.mu.Lock()
-					if rt.attempt == attempt {
-						rt.status.AuthURL = st.AuthURL
-					}
-					if rt.attempt == attempt && st.AuthURL != "" && rt.status.State != "error" {
-						rt.status.State = "needs-login"
-					}
-					rt.mu.Unlock()
-				}
-			}
-		}
-	}()
-	st, err := ts.Up(attemptCtx)
-	if err != nil {
+	// Status reads the current login URL directly from the local client.
+	if _, err := ts.Up(attemptCtx); err != nil {
 		fail(err)
 		return
 	}
-	cancel()
+	var st *ipnstate.Status
 	rt.mu.Lock()
 	if rt.attempt == attempt {
 		rt.status.AuthURL = ""
@@ -194,8 +167,14 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 	// checking instead of forcing a restart when those prerequisites are absent.
 	for {
 		st, err = lc.Status(attemptCtx)
-		if err == nil && len(st.CertDomains) > 0 && st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled {
-			break
+		if err == nil && running(st) {
+			if err := rt.store.BindTailnet(string(st.CurrentTailnet.StableID)); err != nil {
+				fail(err)
+				return
+			}
+			if len(st.CertDomains) > 0 && st.CurrentTailnet.MagicDNSEnabled {
+				break
+			}
 		}
 		select {
 		case <-attemptCtx.Done():
@@ -228,52 +207,34 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		if err != nil {
 			return "", err
 		}
-		if who.UserProfile == nil || who.Node == nil || len(who.Node.Tags) != 0 {
-			return "", errors.New("user identity required")
+		st, err := lc.StatusWithoutPeers(ctx)
+		if err != nil || !rt.trusted(st) {
+			return "", errors.New("unverified tailnet")
 		}
-		login := who.UserProfile.LoginName
-		// Reachability is not authorization: users of other tailnets can reach a
-		// shared node, so only the allowlist or explicit open access admits.
-		if !rt.store.Get().Admits(login) {
-			return "", errors.New("identity not in admin allowlist")
-		}
-		return login, nil
+		return adminLogin(rt.store.Get(), st.CurrentTailnet.MagicDNSSuffix, who.Node, who.UserProfile)
 	}
 	currentHost := func() (string, string) {
-		rt.mu.RLock()
-		d := rt.domain
-		rt.mu.RUnlock()
-		if d != "" {
-			return d, "https://" + d
-		}
 		ctx, cancel := context.WithTimeout(attemptCtx, 3*time.Second)
 		defer cancel()
-		st, err := lc.Status(ctx)
-		if err == nil && st.BackendState == "Running" && len(st.CertDomains) > 0 && st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled {
-			d = st.CertDomains[0]
-			rt.mu.Lock()
-			if rt.attempt == attempt {
-				rt.domain = d
-				rt.status.AdminURL = "https://" + d
-			}
-			rt.mu.Unlock()
-			return d, "https://" + d
+		st, err := lc.StatusWithoutPeers(ctx)
+		if err != nil || !rt.trusted(st) || !st.CurrentTailnet.MagicDNSEnabled || len(st.CertDomains) == 0 {
+			return "", ""
 		}
-		return "", ""
+		d := st.CertDomains[0]
+		return d, "https://" + d
 	}
 	admin := server(rt.gateway.AdminWithHost(filepath.Join(rt.stateDir, "routes.json"), currentHost, identify, rt.setup.Tailnet()))
 	admin.ReadTimeout = 15 * time.Second
 	admin.WriteTimeout = 30 * time.Second
-	rt.mu.Lock()
-	rt.admin = admin
-	rt.domain = domain
-	rt.status.AdminURL = "https://" + domain
-	rt.mu.Unlock()
 	if err := rt.store.Seal(); err != nil {
 		ln.Close()
 		fail(fmt.Errorf("lock local management: %w", err))
 		return
 	}
+	rt.mu.Lock()
+	rt.admin = admin
+	rt.domain = domain
+	rt.mu.Unlock()
 	slog.Info("tailnet dashboard ready", "url", "https://"+domain)
 	served := make(chan error, 1)
 	go func() { served <- admin.Serve(ln) }()
@@ -369,6 +330,8 @@ func (rt *runtime) Logout(ctx context.Context) (logoutErr error) {
 func (rt *runtime) Status(ctx context.Context) setup.Status {
 	rt.mu.RLock()
 	v := rt.status
+	v.AuthURL, v.AdminURL = "", ""
+	listening := rt.admin != nil
 	ts := rt.ts
 	rt.mu.RUnlock()
 	v.Peers = []setup.Peer{}
@@ -389,32 +352,44 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 		v.Error = "Tailscale status unavailable: " + err.Error()
 		return v
 	}
-	v.AuthURL = st.AuthURL
-	// Derive backend connectivity live, while preserving dashboard startup errors.
+	if st.Self != nil {
+		v.KeyExpiry = st.Self.KeyExpiry
+	}
 	switch st.BackendState {
 	case "NeedsLogin":
 		v.State = "needs-login"
-		v.AdminURL = ""
+		v.AuthURL = st.AuthURL
+		return v
 	case "Running":
-		if v.State != "error" {
-			v.State = "connected"
-		}
-		if len(st.CertDomains) > 0 && st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled {
-			domain := st.CertDomains[0]
-			v.AdminURL = "https://" + domain
-			rt.mu.Lock()
-			if rt.admin != nil {
-				rt.domain = domain
-				rt.status.AdminURL = v.AdminURL
+		if !rt.trusted(st) {
+			v.State = "connecting"
+			if listening {
+				v.State = "error"
+				v.Error = "Cannot verify the original tailnet or gateway key. Check Tailscale enrollment."
 			}
-			rt.mu.Unlock()
+			return v
 		}
+		v.State = "connected"
 	default:
+		v.AuthURL = st.AuthURL
 		v.State = "connecting"
+		return v
 	}
-	v.MagicDNS = st.CurrentTailnet != nil && st.CurrentTailnet.MagicDNSEnabled
+	v.MagicDNS = st.CurrentTailnet.MagicDNSEnabled
 	v.HTTPS = len(st.CertDomains) > 0
+	if listening && v.MagicDNS && v.HTTPS {
+		d := st.CertDomains[0]
+		v.AdminURL = "https://" + d
+		rt.mu.Lock()
+		if rt.ts == ts && rt.admin != nil {
+			rt.domain = d
+		}
+		rt.mu.Unlock()
+	}
 	for _, p := range st.Peer {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) {
+			continue
+		}
 		peer := setup.Peer{Name: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, IPs: []string{}}
 		for _, ip := range p.TailscaleIPs {
 			peer.IPs = append(peer.IPs, ip.String())
@@ -444,6 +419,14 @@ func (rt *runtime) Dial(ctx context.Context, network, address string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
+	if !rt.trusted(st) {
+		return nil, errors.New("gateway is not connected to its original tailnet")
+	}
+	for k, p := range st.Peer {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) {
+			delete(st.Peer, k)
+		}
+	}
 	ip, err := peerAddress(st.Peer, host)
 	if err != nil {
 		return nil, err
@@ -460,38 +443,36 @@ func ownerLogin(st *ipnstate.Status) string {
 	return st.User[st.Self.UserID].LoginName
 }
 
-// peerAddress resolves an upstream host. A full name or IP identifies one peer.
-// A short name can match several, including nodes shared in from other tailnets,
-// so it is accepted only when unambiguous: public traffic must never go to
-// whichever same-named peer happens to come first.
+// A name or IP must resolve to exactly one eligible peer.
 func peerAddress(peers map[key.NodePublic]*ipnstate.PeerStatus, host string) (string, error) {
-	short := []string{}
+	var match string
 	for _, peer := range peers {
-		if len(peer.TailscaleIPs) == 0 {
+		if peer == nil || len(peer.TailscaleIPs) == 0 {
 			continue
 		}
-		address := peer.TailscaleIPs[0].String()
 		full := strings.TrimSuffix(peer.DNSName, ".")
-		if strings.EqualFold(host, full) {
-			return address, nil
-		}
-		for _, ip := range peer.TailscaleIPs {
-			if host == ip.String() {
-				return ip.String(), nil
+		short, _, _ := strings.Cut(full, ".")
+		ip := peer.TailscaleIPs[0]
+		found := host != "" && (strings.EqualFold(host, full) || strings.EqualFold(host, short))
+		for _, addr := range peer.TailscaleIPs {
+			if host == addr.String() {
+				ip = addr
+				found = true
+				break
 			}
 		}
-		if strings.EqualFold(host, strings.Split(full, ".")[0]) {
-			short = append(short, address)
+		if !found {
+			continue
 		}
+		if !peerIP(ip) || match != "" {
+			return "", errors.New("invalid or ambiguous Tailscale peer")
+		}
+		match = ip.String()
 	}
-	switch len(short) {
-	case 0:
+	if match == "" {
 		return "", fmt.Errorf("upstream %q is not a known tailnet peer", host)
-	case 1:
-		return short[0], nil
-	default:
-		return "", fmt.Errorf("upstream %q matches %d tailnet peers; use the full MagicDNS name", host, len(short))
 	}
+	return match, nil
 }
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 * 1024}

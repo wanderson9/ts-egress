@@ -37,7 +37,7 @@ jobs:
       - name: Verify application
         run: |
           go vet ./...
-          go test -race ./...
+          go test -tags=ts_omit_logtail -race ./...
           go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
           cd web
           npm ci
@@ -86,7 +86,7 @@ jobs:
         run: |
           mkdir -p release
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o ts-egress ./cmd/ts-egress
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o ts-egress ./cmd/ts-egress
             tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md LICENSE VERSION
           done
           cd release

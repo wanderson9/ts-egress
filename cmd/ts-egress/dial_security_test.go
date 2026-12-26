@@ -28,8 +28,8 @@ func (n *recordingDialNode) Dial(_ context.Context, network, address string) (ne
 
 // Exercise the production dialer, not the unrestricted dialer used by proxy tests.
 func TestDialSecurityBoundary(t *testing.T) {
-	status := &ipnstate.Status{Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-		{}: {DNSName: "backend.example.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.2")}},
+	status := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSSuffix: "example.ts.net"}, Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		{}: {InNetworkMap: true, DNSName: "backend.example.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.2")}},
 	}}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(status)
@@ -38,7 +38,7 @@ func TestDialSecurityBoundary(t *testing.T) {
 	node := &recordingDialNode{readyNode: readyNode{client: &local.Client{Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, api.Listener.Addr().String())
 	}}}}
-	rt := &runtime{ts: node}
+	rt := &runtime{ts: node, store: enrolledStore(t)}
 	for _, host := range []string{"backend", "BACKEND.EXAMPLE.TS.NET", "100.100.1.2"} {
 		conn, err := rt.Dial(context.Background(), "tcp", net.JoinHostPort(host, "8080"))
 		if err != nil {

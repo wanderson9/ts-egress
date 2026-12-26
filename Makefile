@@ -2,16 +2,16 @@
 frontend:
 	cd web && npm ci && npm run build
 build: frontend
-	CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/ts-egress ./cmd/ts-egress
+	CGO_ENABLED=0 go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o bin/ts-egress ./cmd/ts-egress
 test:
-	go test -race ./...
+	go test -tags=ts_omit_logtail -race ./...
 	cd web && npm test
 	cd web && npm run format:check
 bench:
 	go test -run '^$$' -bench . -benchmem ./internal/gateway
 check:
 	go vet ./...
-	go test -race ./...
+	go test -tags=ts_omit_logtail -race ./...
 	cd web && npm ci && npm run format:check && npm test && npm run build
 smoke:
 	@set -eu; project="ts-egress-smoke-$$$$"; \

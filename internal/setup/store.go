@@ -24,11 +24,15 @@ type Settings struct {
 	Connect      bool     `json:"connect"`
 	TailnetOnly  bool     `json:"tailnetOnly"`
 	PasswordHash string   `json:"-"`
+	TailnetID    string   `json:"-"`
 }
 
 // Admits reports whether a verified Tailscale login may administer the gateway.
 // An empty allowlist admits nobody unless open access was explicitly chosen.
 func (v Settings) Admits(login string) bool {
+	if login == "" {
+		return false
+	}
 	if len(v.Admins) == 0 {
 		return v.OpenAccess
 	}
@@ -38,6 +42,7 @@ func (v Settings) Admits(login string) bool {
 type diskSettings struct {
 	Settings
 	PasswordHash string `json:"passwordHash"`
+	BoundTailnet string `json:"tailnetID,omitempty"`
 }
 type Store struct {
 	mu       sync.RWMutex
@@ -67,6 +72,7 @@ func Open(dir string) (*Store, error) {
 	}
 	s.value = d.Settings
 	s.value.PasswordHash = d.PasswordHash
+	s.value.TailnetID = d.BoundTailnet
 	if s.value.PasswordHash == "" {
 		return nil, errors.New("existing settings contain no administrator password")
 	}
@@ -92,7 +98,7 @@ func (s *Store) Get() Settings {
 	return v
 }
 func (s *Store) write(v Settings) error {
-	b, err := json.MarshalIndent(diskSettings{Settings: v, PasswordHash: v.PasswordHash}, "", "  ")
+	b, err := json.MarshalIndent(diskSettings{Settings: v, PasswordHash: v.PasswordHash, BoundTailnet: v.TailnetID}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -240,6 +246,7 @@ func (s *Store) UpdateAtRevision(v Settings, revision uint64, check bool) error 
 	}
 	v.PasswordHash = s.value.PasswordHash
 	v.TailnetOnly = s.value.TailnetOnly
+	v.TailnetID = s.value.TailnetID
 	return s.write(v)
 }
 
@@ -286,4 +293,26 @@ func token() string {
 		panic(err)
 	}
 	return hex.EncodeToString(b[:])
+}
+
+// BindTailnet is a one-time trust decision. Reauthorizing a node must never
+// transfer existing routes or dashboard access to another network.
+func (s *Store) BindTailnet(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if id == "" {
+		return errors.New("Tailscale did not supply a stable tailnet ID")
+	}
+	if s.value.TailnetID == id {
+		return nil
+	}
+	if s.value.TailnetID != "" {
+		return errors.New("wrong tailnet: reconnect to the original tailnet before using this configuration")
+	}
+	if s.value.PasswordHash == "" || !s.value.Connect {
+		return errors.New("finish local setup before enrollment")
+	}
+	v := s.value
+	v.TailnetID = id
+	return s.write(v)
 }

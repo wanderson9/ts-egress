@@ -59,16 +59,13 @@ func (n *readyNode) ListenTLS(string, string) (net.Listener, error) {
 
 func TestListenerFailureAfterUpCanRetry(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "Running", CertDomains: []string{"egress.ts.net"}, CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true}})
+		json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "Running", CertDomains: []string{"egress.ts.net"}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSEnabled: true}, Self: &ipnstate.PeerStatus{}})
 	}))
 	defer api.Close()
 	lc := &local.Client{Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, api.Listener.Addr().String())
 	}}
-	store, err := setup.Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := enrolledStore(t)
 	var starts, closes atomic.Int32
 	rt := &runtime{ctx: context.Background(), store: store, newNode: func() tailnetNode { return &readyNode{failingNode{&starts, &closes}, lc} }}
 	for range 2 {
@@ -267,7 +264,7 @@ func TestOwnerLogin(t *testing.T) {
 func TestConnectAdoptsAuthorizingAccountBeforeDashboard(t *testing.T) {
 	const id = tailcfg.UserID(7)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "Running", CertDomains: []string{"egress.ts.net"}, CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true}, Self: &ipnstate.PeerStatus{UserID: id}, User: map[tailcfg.UserID]tailcfg.UserProfile{id: {LoginName: "me@example.com"}}})
+		json.NewEncoder(w).Encode(&ipnstate.Status{BackendState: "Running", CertDomains: []string{"egress.ts.net"}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSEnabled: true}, Self: &ipnstate.PeerStatus{UserID: id}, User: map[tailcfg.UserID]tailcfg.UserProfile{id: {LoginName: "me@example.com"}}})
 	}))
 	defer api.Close()
 	lc := &local.Client{Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -324,9 +321,9 @@ func TestConnectAdoptsAuthorizingAccountBeforeDashboard(t *testing.T) {
 func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 	var state atomic.Value
 	state.Store(&ipnstate.Status{
-		BackendState:   "Running",
+		BackendState: "Running", Self: &ipnstate.PeerStatus{},
 		CertDomains:    []string{"old.tail.ts.net"},
-		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true},
+		CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSEnabled: true},
 	})
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -351,7 +348,7 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := &runtime{
-		ctx:     context.Background(),
+		ctx: context.Background(), store: enrolledStore(t),
 		ts:      &readyNode{failingNode{&starts, &closes}, lc},
 		gateway: g,
 		admin:   &http.Server{},
@@ -375,9 +372,9 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		t.Fatalf("stale AdminURL after logout: %q", st.AdminURL)
 	}
 	state.Store(&ipnstate.Status{
-		BackendState:   "Running",
+		BackendState: "Running", Self: &ipnstate.PeerStatus{},
 		CertDomains:    []string{"new.tail.ts.net"},
-		CurrentTailnet: &ipnstate.TailnetStatus{MagicDNSEnabled: true},
+		CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSEnabled: true},
 	})
 	if st := rt.Status(context.Background()); st.AdminURL != "https://new.tail.ts.net" {
 		t.Fatalf("AdminURL not refreshed: %q", st.AdminURL)
