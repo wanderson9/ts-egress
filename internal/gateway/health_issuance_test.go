@@ -1,11 +1,6 @@
 package gateway
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"encoding/pem"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,27 +24,11 @@ func TestBeginIssuanceTracksConcurrentFirstRequests(t *testing.T) {
 	}
 }
 
-func writeHealthCert(t *testing.T, dir, domain string, expiry time.Time) {
-	t.Helper()
-	cert := &x509.Certificate{DNSNames: []string{domain}, NotBefore: time.Now().Add(-time.Hour), NotAfter: expiry}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, key.Public(), key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, domain), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestBeginIssuanceOnlySkipsUsableCachedCertificate(t *testing.T) {
 	domain := "cache.example"
 	dir := t.TempDir()
 	h := NewHealth(dir)
-	writeHealthCert(t, dir, domain, time.Now().Add(time.Hour))
+	writeCachedHealthCert(t, dir, domain, 1, time.Now().Add(time.Hour))
 	finish := h.BeginIssuance(domain)
 	finish()
 	if got := h.Snapshot([]Route{{Domain: domain}})[domain].Certificate.Attempt; got != "" {
@@ -61,7 +40,7 @@ func TestBeginIssuanceOnlySkipsUsableCachedCertificate(t *testing.T) {
 	h.mu.Lock()
 	delete(h.usableCache, domain)
 	h.mu.Unlock()
-	writeHealthCert(t, dir, domain, time.Now().Add(-time.Hour))
+	writeCachedHealthCert(t, dir, domain, 1, time.Now().Add(-time.Hour))
 	finish = h.BeginIssuance(domain)
 	if got := h.Snapshot([]Route{{Domain: domain}})[domain].Certificate.Attempt; got != "Issuing" {
 		t.Fatalf("expired cache attempt = %q", got)

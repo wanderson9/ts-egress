@@ -205,15 +205,17 @@ export function Dashboard() {
         </p>
       )}
       <section className="panel">
-        <label className="native-field">
-          Filter domains{' '}
-          <input
-            type="search"
-            value={domainFilter}
-            onChange={(e) => setDomainFilter(e.target.value)}
-          />
-        </label>
-        <p className="upstream">Traffic: last 24 hours; resets on restart.</p>
+        <div className="table-tools">
+          <label className="native-field">
+            Filter domains{' '}
+            <input
+              type="search"
+              value={domainFilter}
+              onChange={(e) => setDomainFilter(e.target.value)}
+            />
+          </label>
+          <span>Last 24 hours of traffic · Resets on restart</span>
+        </div>
         <div className="table-wrap">
           <table className="site-table" aria-label="Service routes">
             <thead>
@@ -269,10 +271,24 @@ export function Dashboard() {
                                 ? 'Backend check disabled'
                                 : statusError
                                   ? 'Backend status unavailable'
-                                  : `${state?.backend?.state ?? 'Not checked'}${state?.backend?.detail ? ': ' + state.backend.detail : ''}${state?.backend?.checked ? ' — checked ' + new Date(state.backend.checked).toLocaleString() : ''}. HTTP origin check; separate from Tailscale host status.`
+                                  : `${state?.backend?.state ?? 'Not checked'}${state?.backend?.detail ? ': ' + state.backend.detail : ''}${state?.backend?.checked && !state.backend.checked.startsWith('0001') ? ' — checked ' + new Date(state.backend.checked).toLocaleString() : ''}. HTTP origin check; separate from Tailscale host status.`
                             }
                           />{' '}
                           {route.upstream}
+                          {route.enabled && !statusError && state?.backend && (
+                            <span
+                              className={
+                                ['Error', 'Offline'].includes(state.backend.state) ? 'error' : ''
+                              }
+                            >
+                              {' '}
+                              ·{' '}
+                              {state.backend.detail?.match(/^\d{3}\b/) &&
+                              !['Stale', 'Unknown'].includes(state.backend.state)
+                                ? 'HTTP ' + state.backend.detail.slice(0, 3)
+                                : state.backend.state}
+                            </span>
+                          )}
                           {route.basicAuth && ' · Basic auth'}
                           {!route.peerID && route.enabled && (
                             <span className="error"> · Blocked — select a device in Edit</span>
@@ -303,7 +319,7 @@ export function Dashboard() {
                       <td>
                         {cert ? (
                           <Button
-                            className={`status-button ${['Expired', 'Invalid', 'Failed', 'Error', 'Not yet valid'].includes(cert.state) ? 'error' : ''}`}
+                            className={`status-button ${['Expired', 'Invalid', 'Failed', 'Error', 'Memory only', 'Unreadable', 'Not yet valid'].includes(cert.state) ? 'error' : ''}`}
                             aria-label={`Certificate ${cert.attempt === 'Failed' || cert.state === 'Failed' || cert.state === 'Error' ? 'failed' : cert.state.toLowerCase()} for ${route.domain}`}
                             onPress={() => setCertificateDomain(route.domain)}
                           >
@@ -365,6 +381,14 @@ export function Dashboard() {
                       <td colSpan={9} id={`activity-${route.domain}`}>
                         {open && (
                           <>
+                            {state?.backend?.detail && !statusError && (
+                              <p>
+                                Backend check · {state.backend.detail}
+                                {state.backend.checked &&
+                                  !state.backend.checked.startsWith('0001') &&
+                                  ' · ' + new Date(state.backend.checked).toLocaleString()}
+                              </p>
+                            )}
                             {state?.lastError && (
                               <p className="error">
                                 Last upstream error: {state.lastError}
@@ -419,7 +443,7 @@ export function Dashboard() {
       {certificateDomain && (
         <CertificateDialog
           domain={certificateDomain}
-          certificate={health[certificateDomain]?.certificate}
+          certificate={statusError || dirty ? undefined : health[certificateDomain]?.certificate}
           enabled={routes.some((r) => r.domain === certificateDomain && r.enabled)}
           onClose={() => setCertificateDomain(undefined)}
           onRefresh={refreshStatus}

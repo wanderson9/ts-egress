@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Button, Dialog, Heading, Modal, ModalOverlay, Form, Link } from 'react-aria-components';
 import { api, type Route, type ServiceHealth, type SetupStatus } from './api';
-import { Field } from './components';
+import { Check, Field } from './components';
 
 export function Popup({
   title,
@@ -51,6 +51,7 @@ export function ServiceEditor({
     [protocol, setProtocol] = useState(original?.protocol === 'https:' ? 'https' : 'http');
   const [peerID, setPeerID] = useState(route?.peerID);
   const [domainError, setDomainError] = useState('');
+  const [requireAuth, setRequireAuth] = useState(!!route?.basicAuth);
   const [authUser, setAuthUser] = useState(route?.basicAuthUser ?? ''),
     [authPassword, setAuthPassword] = useState('');
   const [peers, setPeers] = useState<SetupStatus['tailnet']['peers']>([]),
@@ -77,6 +78,7 @@ export function ServiceEditor({
     return {
       value: matches ? host : peer.name || peer.ips[0],
       id: peer.id,
+      ips: peer.ips,
       label: `${peer.name || peer.ips[0]}${peer.online ? '' : ' (offline)'}`,
     };
   });
@@ -116,10 +118,11 @@ export function ServiceEditor({
             peerID,
             upstream: `${protocol}://${address}:${port}`,
             enabled: route?.enabled ?? true,
-            basicAuthUser: authUser.trim() || undefined,
-            basicAuthPassword:
-              authPassword || (keepPassword ? route?.basicAuthPassword : undefined),
-            basicAuth: !!authUser.trim(),
+            basicAuthUser: requireAuth ? authUser.trim() : undefined,
+            basicAuthPassword: requireAuth
+              ? authPassword || (keepPassword ? route?.basicAuthPassword : undefined)
+              : undefined,
+            basicAuth: requireAuth,
           });
         }}
       >
@@ -169,26 +172,13 @@ export function ServiceEditor({
           </p>
         )}
         <div className="device-details">
-          <span>{error || (!loading && !peers.length ? 'No hosts found.' : '')}</span>
+          <span>
+            {error || (!loading && !peers.length ? 'No hosts found.' : current?.ips.join(' · '))}
+          </span>
           <Button className="secondary" isDisabled={loading} onPress={load}>
             {loading ? 'Loading…' : 'Refresh hosts'}
           </Button>
         </div>
-        <fieldset>
-          <legend>HTTP Basic authentication</legend>
-          <Field label="Username" value={authUser} onChange={setAuthUser} />
-          <Field
-            label={keepPassword ? 'New password (leave blank to keep)' : 'Password'}
-            isRequired={!!authUser.trim() && !keepPassword}
-            type="password"
-            description="12–72 bytes."
-            minLength={12}
-            maxLength={72}
-            autoComplete="new-password"
-            value={authPassword}
-            onChange={setAuthPassword}
-          />
-        </fieldset>
         <div className="endpoint-fields">
           <Field
             label="Port"
@@ -207,6 +197,38 @@ export function ServiceEditor({
             </select>
           </label>
         </div>
+        <Check isSelected={requireAuth} onChange={setRequireAuth}>
+          Require HTTP Basic authentication
+        </Check>
+        {requireAuth && (
+          <div className="credentials">
+            <Field
+              label="Username"
+              isRequired
+              validate={(value) =>
+                !value.trim() || value.includes(':') ? 'Enter a username without a colon.' : null
+              }
+              autoComplete="off"
+              value={authUser}
+              onChange={setAuthUser}
+            />
+            <Field
+              label={keepPassword ? 'New password (leave blank to keep)' : 'Password'}
+              isRequired={!keepPassword}
+              type="password"
+              description="12–72 bytes."
+              validate={(value) => {
+                if (!value && keepPassword) return null;
+                const size = new TextEncoder().encode(value).length;
+                return size < 12 || size > 72 ? 'Password must be 12–72 bytes.' : null;
+              }}
+              maxLength={72}
+              autoComplete="new-password"
+              value={authPassword}
+              onChange={setAuthPassword}
+            />
+          </div>
+        )}
         <div className="actions">
           <Button className="secondary" onPress={onClose}>
             Cancel
@@ -255,8 +277,11 @@ export function CertificateDialog({
       {certificate?.state === 'Expired' && (
         <p>Check DNS and gateway reachability, then retry certificate issuance when available.</p>
       )}
-      {certificate?.state === 'Invalid' && (
-        <p>Check the domain’s DNS records and gateway certificate configuration.</p>
+      {certificate?.state === 'Valid' && (
+        <p>
+          The cached key pair matches this domain and is within its validity dates. Public
+          reachability and trust were not checked.
+        </p>
       )}
       {certificate?.state === 'Not yet valid' && (
         <p>Check the gateway clock and certificate validity dates.</p>

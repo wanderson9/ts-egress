@@ -112,6 +112,37 @@ a {
 .padded {
   padding: 16px;
 }
+.table-tools {
+  display: flex;
+  padding: 10px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #aeb8c3;
+  font-size: 12px;
+}
+.table-tools .native-field {
+  flex-direction: row;
+  align-items: center;
+  margin: 0;
+}
+.table-tools input {
+  background: #0e1115;
+  color: inherit;
+  padding: 6px;
+  border: 1px solid #3b444f;
+  border-radius: 4px;
+  width: min(210px, 48vw);
+}
+.upstream,
+.site-toggle {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.warning {
+  color: #dfb95b;
+}
 .table-caption {
   font-size: 12px;
   margin: 0 0 8px;
@@ -239,7 +270,7 @@ select {
   width: 100%;
 }
 .react-aria-Input[data-disabled] {
-  opacity: 0.5;
+  opacity: 0.8;
 }
 .react-aria-Input[data-invalid] {
   border-color: #de8585;
@@ -370,6 +401,10 @@ h2[tabindex] {
   padding: 24px;
 }
 .react-aria-Modal {
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   background: #191e24;
   border: 1px solid #46515f;
   border-radius: 5px;
@@ -380,8 +415,9 @@ h2[tabindex] {
   outline: none;
 }
 .react-aria-Dialog .actions {
+  flex-wrap: wrap;
   justify-content: flex-end;
-  margin-top: 20px;
+  margin-top: 14px;
 }
 body[data-page='setup'] main {
   max-width: 850px;
@@ -398,6 +434,20 @@ code {
     monospace;
 }
 @media (max-width: 700px) {
+  .react-aria-ModalOverlay {
+    padding: 8px;
+  }
+  .react-aria-Modal {
+    padding: 14px;
+  }
+  .wizard-toolbar,
+  .actions {
+    flex-wrap: wrap;
+  }
+
+  .site-table th[scope='row'] {
+    min-width: 265px;
+  }
   .app-footer {
     width: calc(100% - 24px);
   }
@@ -458,10 +508,12 @@ code {
 }
 .endpoint-fields {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 .device-details > span {
+  overflow-wrap: anywhere;
+  min-width: 0;
   color: #9da7b2;
 }
 .danger {
@@ -493,4 +545,18 @@ code {
 }
 .status.error .status-dot {
   background: #c05a5a;
+}
+
+.panel form > .actions {
+  margin-top: 12px;
+}
+.react-aria-Dialog .native-field,
+.react-aria-Dialog .react-aria-TextField {
+  margin: 10px 0;
+}
+.react-aria-Dialog .endpoint-fields {
+  margin-top: 4px;
+}
+.react-aria-Dialog .react-aria-Checkbox {
+  margin: 8px 0;
 }

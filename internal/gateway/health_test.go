@@ -2,18 +2,11 @@ package gateway
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
-	"crypto/x509"
-	"encoding/pem"
 	"errors"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -75,13 +68,7 @@ func TestServiceHealth(t *testing.T) {
 	if s.Host.State != "Offline" || s.Certificate.State != "Not issued" {
 		t.Fatal(s)
 	}
-	key, _ := rsa.GenerateKey(rand.Reader, 2048)
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"app.example.com"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(filepath.Join(dir, "app.example.com"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+	der := writeCachedHealthCert(t, dir, "app.example.com", 1, time.Now().Add(24*time.Hour))
 	h.mu.Lock()
 	h.cacheRefreshed["app.example.com"] = time.Time{}
 	h.mu.Unlock()
@@ -91,15 +78,7 @@ func TestServiceHealth(t *testing.T) {
 	h.Issuing("app.example.com")
 	// A background renewal updates the disk cache but not the TLS callback.
 	h.Certificate("app.example.com", &tls.Certificate{Certificate: [][]byte{der}}, nil)
-	template.SerialNumber = big.NewInt(2)
-	template.NotAfter = time.Now().Add(60 * 24 * time.Hour)
-	renewed, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app.example.com"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: renewed}), 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeCachedHealthCert(t, dir, "app.example.com", 2, time.Now().Add(60*24*time.Hour))
 	h.mu.Lock()
 	h.cacheRefreshed["app.example.com"] = time.Time{}
 	h.mu.Unlock()

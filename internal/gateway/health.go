@@ -2,6 +2,8 @@ package gateway
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -39,6 +41,8 @@ type Health struct {
 	retries        map[string]time.Time
 	failedAt       map[string]time.Time
 	upstreams      map[string]string
+	peerIDs        map[string]string
+	enabled        map[string]bool
 	retryJobs      map[string]*retryJob
 	issuance       map[string]int
 	generations    map[string]uint64
@@ -161,6 +165,8 @@ func (h *Health) Reconcile(routes []Route) {
 	defer h.mu.Unlock()
 	h.reconciled = true
 	current := make(map[string]string, len(routes))
+	ids := make(map[string]string, len(routes))
+	enabled := make(map[string]bool, len(routes))
 	for _, route := range routes {
 		previous, exists := h.upstreams[route.Domain]
 		if !exists || previous != route.Upstream {
@@ -176,6 +182,11 @@ func (h *Health) Reconcile(routes []Route) {
 			delete(h.failedAt, route.Domain)
 			delete(h.retries, route.Domain)
 		}
+		if h.peerIDs[route.Domain] != route.PeerID || h.enabled[route.Domain] != route.Enabled {
+			delete(h.services, route.Domain)
+		}
+		ids[route.Domain] = route.PeerID
+		enabled[route.Domain] = route.Enabled
 		current[route.Domain] = route.Upstream
 	}
 	for domain := range h.services {
@@ -211,6 +222,8 @@ func (h *Health) Reconcile(routes []Route) {
 		}
 	}
 	h.upstreams = current
+	h.peerIDs = ids
+	h.enabled = enabled
 }
 func (h *Health) Retry(domain string, request func(context.Context, string) (*tls.Certificate, error)) bool {
 	return h.RetryContext(context.Background(), domain, request)
@@ -353,8 +366,8 @@ func (h *Health) certificate(domain string, cert *tls.Certificate, err error) {
 	h.certificates[domain] = v
 	if err == nil && v.State == "Valid" {
 		h.usableCache[domain] = v.Expires
-		h.diskCache[domain] = v
-		h.cacheRefreshed[domain] = time.Now()
+		// A successful in-memory handshake says nothing about persistence.
+		// Only a disk read can advance the cache refresh timestamp.
 	}
 }
 func (h *Health) ClearAttempt(domain string) {
@@ -402,17 +415,28 @@ func (h *Health) Snapshot(routes []Route) map[string]ServiceHealth {
 				v.Host = p
 				if r.PeerID != "" && p.ID != r.PeerID {
 					v.Host = PeerHealth{State: "Device changed", Detail: "Select the replacement device in Edit service."}
-					v.Backend = BackendHealth{State: "Unknown"}
+					if r.Enabled {
+						v.Backend = BackendHealth{State: "Unknown"}
+					}
 				}
 			} else if len(h.peers) > 0 {
 				v.Host = PeerHealth{State: "Not found"}
+				if r.Enabled {
+					v.Backend = BackendHealth{State: "Unknown"}
+				}
 			}
 		}
 		v.Certificate = h.certificates[r.Domain]
 		if cached := h.diskCache[r.Domain]; cached.State != "" {
 			attempt, detail := v.Certificate.Attempt, v.Certificate.Detail
 			v.Certificate = cached
-			v.Certificate.Attempt, v.Certificate.Detail = attempt, detail
+			v.Certificate.Attempt = attempt
+			if detail != "" {
+				v.Certificate.Detail = detail
+			}
+		} else if v.Certificate.State == "Valid" {
+			v.Certificate.State = "Memory only"
+			v.Certificate.Detail = "The certificate was served, but no cached key pair was found. Check storage before restarting."
 		}
 		if v.Certificate.State == "" {
 			v.Certificate.State = "Not issued"
@@ -467,25 +491,52 @@ func (h *Health) refreshCertificates(routes []Route) {
 	}
 }
 
+// Inspect both autocert variants without retaining key material. If one is
+// broken, show the problem even when the other still works.
 func cachedCertificate(dir, domain string) CertificateHealth {
-	for _, name := range []string{domain, domain + "+rsa"} {
-		b, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
+	var result CertificateHealth
+	for _, suffix := range []string{"", "+rsa"} {
+		b, err := os.ReadFile(filepath.Join(dir, domain+suffix))
+		if os.IsNotExist(err) {
 			continue
 		}
-		for len(b) > 0 {
-			block, rest := pem.Decode(b)
-			if block == nil {
-				break
-			}
-			b = rest
-			if block.Type == "CERTIFICATE" {
-				if cert, err := x509.ParseCertificate(block.Bytes); err == nil {
-					return certificateState(cert, domain)
-				}
-				break
-			}
+		if err != nil {
+			return CertificateHealth{State: "Unreadable", Detail: "Cannot read the cached key pair. Check storage permissions."}
+		}
+		state := cachedPair(b, domain, suffix == "+rsa")
+		if state.State != "Valid" {
+			return state
+		}
+		if result.State == "" || state.Expires.Before(result.Expires) {
+			result = state
 		}
 	}
-	return CertificateHealth{}
+	return result
+}
+
+func cachedPair(b []byte, domain string, wantRSA bool) CertificateHealth {
+	invalid := CertificateHealth{State: "Invalid", Detail: "The cached certificate or matching private key is missing or invalid."}
+	key, chain := pem.Decode(b)
+	if key == nil {
+		return invalid
+	}
+	pair, err := tls.X509KeyPair(chain, b[:len(b)-len(chain)])
+	if err != nil {
+		return invalid
+	}
+	_, isRSA := pair.PrivateKey.(*rsa.PrivateKey)
+	_, isEC := pair.PrivateKey.(*ecdsa.PrivateKey)
+	if wantRSA && !isRSA || !wantRSA && !isEC {
+		return invalid
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return invalid
+	}
+	for _, der := range pair.Certificate[1:] {
+		if _, err := x509.ParseCertificate(der); err != nil {
+			return invalid
+		}
+	}
+	return certificateState(leaf, domain)
 }

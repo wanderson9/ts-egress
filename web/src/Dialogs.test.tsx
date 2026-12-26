@@ -130,3 +130,51 @@ it('requires deliberate selection when a device name is recycled', async () => {
   await user.click(save);
   expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ peerID: 'new-device' }));
 });
+
+it('keeps a pending password rotation on edit and drops both credentials on removal', async () => {
+  const { ServiceEditor } = await import('./Dialogs');
+  const onSave = vi.fn();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            tailnet: { peers: [{ name: 'app.mine.ts.net', id: 'device', ips: [], online: true }] },
+          }),
+        ),
+    ),
+  );
+  render(
+    <ServiceEditor
+      route={{
+        domain: 'app.example.com',
+        upstream: 'http://app.mine.ts.net:3000',
+        peerID: 'device',
+        enabled: true,
+        basicAuth: true,
+        basicAuthUser: 'reader',
+        basicAuthPassword: 'pending password',
+      }}
+      onSave={onSave}
+      onClose={() => {}}
+    />,
+  );
+  const user = userEvent.setup();
+  await screen.findByRole('option', { name: 'app.mine.ts.net' });
+  const save = screen.getByRole('button', { name: 'Update service' });
+  await user.click(save);
+  expect(onSave).toHaveBeenLastCalledWith(
+    expect.objectContaining({ basicAuthPassword: 'pending password' }),
+  );
+  await user.type(screen.getByLabelText('New password (leave blank to keep)'), 'another password');
+  await user.click(screen.getByRole('checkbox', { name: 'Require HTTP Basic authentication' }));
+  await user.click(save);
+  expect(onSave).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      basicAuth: false,
+      basicAuthUser: undefined,
+      basicAuthPassword: undefined,
+    }),
+  );
+});

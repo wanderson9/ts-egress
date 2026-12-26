@@ -2,8 +2,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
@@ -17,7 +18,7 @@ import (
 
 func writeCachedHealthCert(t *testing.T, dir, domain string, serial int64, expiry time.Time) []byte {
 	t.Helper()
-	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +27,12 @@ func writeCachedHealthCert(t *testing.T, dir, domain string, serial int64, expir
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, domain), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600); err != nil {
+	private, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := append(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: private}), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+	if err := os.WriteFile(filepath.Join(dir, domain), encoded, 0600); err != nil {
 		t.Fatal(err)
 	}
 	return der
@@ -169,5 +175,36 @@ func TestCertificateDiskCacheRefreshesRenewalAndExpiry(t *testing.T) {
 	h.mu.Unlock()
 	if got := h.Snapshot(routes)[domain].Certificate; got.State != "Expired" {
 		t.Fatalf("expired cache not reflected: %+v", got)
+	}
+}
+
+func TestCacheHealthRequiresMatchingPrivateKey(t *testing.T) {
+	dir := t.TempDir()
+	const domain = "keys.example.com"
+	path := filepath.Join(dir, domain)
+	der := writeCachedHealthCert(t, dir, domain, 1, time.Now().Add(time.Hour))
+	first, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, _ := pem.Decode(first)
+	other := writeCachedHealthCert(t, dir, domain, 2, time.Now().Add(time.Hour))
+	h := NewHealth(dir)
+	routes := []Route{{Domain: domain}}
+	h.Certificate(domain, &tls.Certificate{Certificate: [][]byte{der}}, nil)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Snapshot(routes)[domain].Certificate; got.State != "Memory only" {
+		t.Fatal(got)
+	}
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: other})
+	for _, data := range [][]byte{cert, append(pem.EncodeToMemory(key), cert...), []byte("broken")} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := cachedCertificate(dir, domain); got.State != "Invalid" || got.Detail == "" {
+			t.Fatal(got)
+		}
 	}
 }
