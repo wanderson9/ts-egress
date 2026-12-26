@@ -30,6 +30,11 @@ settings.json
 routes.json
 blocked-ips.json
 geo-quota.json
+.settings-*
+.routes-*
+.blocks-*
+.geo-*
+tailscale/
 certs/
 *.key
 *.pem

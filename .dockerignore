@@ -15,3 +15,5 @@
 !web/src/*.ts
 !web/src/*.tsx
 !web/src/*.css
+**/*_test.go
+web/src/*.test.tsx

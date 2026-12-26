@@ -22,6 +22,7 @@ cleanup_smoke() {
     docker rm -f "$name" "$name-restore" >/dev/null 2>&1 || :
     smoke_compose "$project-restore" down --volumes --remove-orphans || :
     smoke_compose "$project" down --volumes --remove-orphans || :
+    docker image rm --no-prune "ts-egress:$project" >/dev/null 2>&1 || :
     rm -f "$override" "$cookie" "$work/state.tgz" "$work/recovery.log"
     rmdir "$work"
 }
