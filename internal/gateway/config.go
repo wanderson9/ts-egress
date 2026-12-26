@@ -52,7 +52,7 @@ func Validate(routes []Route) error {
 		if r.BasicAuth && r.BasicAuthUser == "" {
 			return errors.New("basic authentication requires credentials")
 		}
-		if (r.BasicAuthUser == "") != (r.BasicAuthPassword == "") || len(r.BasicAuthUser) > 255 || strings.ContainsAny(r.BasicAuthUser, "\r\n\x00") {
+		if (r.BasicAuthUser == "") != (r.BasicAuthPassword == "") || len(r.BasicAuthUser) > 255 || strings.ContainsAny(r.BasicAuthUser, ":\r\n\x00") {
 			return errors.New("basic authentication requires a username and password (maximum 72 password bytes)")
 		}
 		if strings.HasPrefix(r.BasicAuthPassword, "bcrypt:") {
@@ -79,8 +79,8 @@ func Validate(routes []Route) error {
 			return errors.New("upstream must be an http(s) origin without credentials, path, query or fragment")
 		}
 		host := u.Hostname()
-		if host == "" {
-			return errors.New("upstream hostname required")
+		if host == "" || len(host) > 253 || strings.HasSuffix(u.Host, ":") || u.ForceQuery || strings.Contains(r.Upstream, "#") {
+			return errors.New("invalid upstream origin")
 		}
 		if p := u.Port(); p != "" {
 			n, err := strconv.Atoi(p)

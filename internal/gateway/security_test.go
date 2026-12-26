@@ -233,7 +233,7 @@ func TestSpoofableHeadersAreStrippedOnTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
-	headers := []string{"Tailscale-User-Login", "Tailscale_User_Login", "X-Forwarded-For", "X_Forwarded_For", "X-Forwarded-Host", "X_Forwarded_Host", "Forwarded", "X-Real-IP", "X_Real_IP", "True-Client-IP", "CF-Connecting-IP", "X-Client-IP", "Fastly-Client-IP", "X-Custom-App"}
+	headers := []string{"Tailscale-User-Login", "Tailscale_User_Login", "X-Forwarded-For", "X_Forwarded_For", "X-Forwarded-Host", "X_Forwarded_Host", "Forwarded", "X-Real-IP", "X_Real_IP", "True-Client-IP", "CF-Connecting-IP", "X-Client-IP", "Fastly-Client-IP", "X-Tailscale-User-Login", "X_Auth_Request_User", "Remote_User", "X-Remote-Groups", "X-Original-Url", "X-Rewrite-Url", "Proxy", "X-Custom-App"}
 	request := "GET / HTTP/1.1\r\nHost: open.example.com\r\nConnection: close\r\n"
 	for _, name := range headers {
 		request += name + ": spoofed\r\n"
@@ -361,8 +361,9 @@ func TestStreamEndsWhenRouteChanges(t *testing.T) {
 	defer upstream.Close()
 	route := Route{Domain: "app.example.com", Upstream: upstream.URL, Enabled: true}
 	for name, change := range map[string]func(*Gateway){
-		"disabled": func(g *Gateway) { disabled := route; disabled.Enabled = false; g.Replace([]Route{disabled}) },
-		"removed":  func(g *Gateway) { g.Replace(nil) },
+		"disabled":   func(g *Gateway) { disabled := route; disabled.Enabled = false; g.Replace([]Route{disabled}) },
+		"removed":    func(g *Gateway) { g.Replace(nil) },
+		"new device": func(g *Gateway) { next := route; next.PeerID = "different-device"; g.Replace([]Route{next}) },
 		"credentials": func(g *Gateway) {
 			protected := route
 			protected.BasicAuthUser, protected.BasicAuthPassword = "u", authTestPassword
@@ -400,5 +401,48 @@ func TestStreamEndsWhenRouteChanges(t *testing.T) {
 				t.Fatal("stream still open after the route change")
 			}
 		})
+	}
+}
+
+func TestUnsupportedPublicRequestsStayAtGateway(t *testing.T) {
+	g := New(func(context.Context, string, string) (net.Conn, error) {
+		t.Error("unexpected upstream dial")
+		return nil, net.ErrClosed
+	})
+	g.Replace([]Route{{Domain: "public.test", Upstream: "http://backend", Enabled: true}})
+	for _, edit := range []func(*http.Request){
+		func(r *http.Request) { r.Method = "CONNECT" },
+		func(r *http.Request) { r.Method = "TRACE" },
+		func(r *http.Request) { r.Host = "public.test:invalid" },
+		func(r *http.Request) { r.Header["Authorization"] = []string{"one", "two"} },
+		func(r *http.Request) { r.Header.Set("Connection", "Upgrade"); r.Header.Set("Upgrade", "h2c") },
+	} {
+		r := httptest.NewRequest("GET", "http://public.test/", nil)
+		edit(r)
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != 403 && w.Code != 404 {
+			t.Errorf("unexpected status %d", w.Code)
+		}
+	}
+}
+
+func TestPublicRequestTrailersAreNotForwarded(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil || string(b) != "body" || len(r.Trailer) > 0 {
+			t.Errorf("body %q, err %v, trailers %v", b, err, r.Trailer)
+		}
+	}))
+	defer up.Close()
+	g := New((&net.Dialer{}).DialContext)
+	g.Replace([]Route{{Domain: "public.test", Upstream: up.URL, Enabled: true}})
+	r := httptest.NewRequest("POST", "http://public.test/", strings.NewReader("body"))
+	r.ContentLength = -1
+	r.Trailer = http.Header{"Tailscale-User-Login": {"untrusted"}}
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatal(w.Code)
 	}
 }

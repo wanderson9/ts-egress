@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -244,6 +245,9 @@ func (g *Gateway) replace(routes []Route) {
 				// Dial and verify TLS against the upstream, but let applications
 				// construct redirects and cookies using the public request host.
 				p.Out.Host = p.In.Host
+				// Trailers are populated as the body is read, after header filtering.
+				// Do not pass a second source of identity or routing metadata.
+				p.Out.Trailer = nil
 				stripUntrustedHeaders(p.Out.Header)
 				p.SetXForwarded()
 			},
@@ -316,16 +320,27 @@ func (g *Gateway) replace(routes []Route) {
 // spoofableHeaders are client-address headers that applications commonly trust
 // behind a proxy. This gateway sets only X-Forwarded-*.
 var spoofableHeaders = map[string]bool{
-	"forwarded":           true,
-	"x-real-ip":           true,
-	"x-client-ip":         true,
-	"x-cluster-client-ip": true,
-	"x-originating-ip":    true,
-	"x-remote-ip":         true,
-	"x-remote-addr":       true,
-	"true-client-ip":      true,
-	"cf-connecting-ip":    true,
-	"fastly-client-ip":    true,
+	"forwarded":                          true,
+	"proxy":                              true,
+	"x-forwarded":                        true,
+	"remote-user":                        true,
+	"remote-email":                       true,
+	"remote-groups":                      true,
+	"x-original-url":                     true,
+	"x-rewrite-url":                      true,
+	"x-original-host":                    true,
+	"x-authenticated-user":               true,
+	"x-authenticated-email":              true,
+	"cf-access-authenticated-user-email": true,
+	"x-real-ip":                          true,
+	"x-client-ip":                        true,
+	"x-cluster-client-ip":                true,
+	"x-originating-ip":                   true,
+	"x-remote-ip":                        true,
+	"x-remote-addr":                      true,
+	"true-client-ip":                     true,
+	"cf-connecting-ip":                   true,
+	"fastly-client-ip":                   true,
 }
 
 // stripUntrustedHeaders removes client-supplied identity and address headers.
@@ -334,7 +349,9 @@ var spoofableHeaders = map[string]bool{
 func stripUntrustedHeaders(header http.Header) {
 	for key := range header {
 		name := strings.ReplaceAll(strings.ToLower(key), "_", "-")
-		if strings.HasPrefix(name, "tailscale-") || strings.HasPrefix(name, "x-forwarded-") || spoofableHeaders[name] {
+		if spoofableHeaders[name] || strings.HasPrefix(name, "tailscale-") ||
+			strings.HasPrefix(name, "x-tailscale-") || strings.HasPrefix(name, "x-auth-request-") ||
+			strings.HasPrefix(name, "x-forwarded-") || strings.HasPrefix(name, "x-remote-") {
 			delete(header, key)
 		}
 	}
@@ -372,11 +389,23 @@ func (g *Gateway) Allows(_ context.Context, host string) error {
 	return nil
 }
 func hostname(host string) string {
-	if h, _, err := net.SplitHostPort(host); err == nil {
+	if h, port, err := net.SplitHostPort(host); err == nil {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 || strings.HasPrefix(host, "[") {
+			return ""
+		}
 		host = h
 	}
 	return strings.ToLower(host)
 }
+func unsupportedUpgrade(r *http.Request) bool {
+	if !isUpgrade(r) {
+		return false
+	}
+	values := r.Header.Values("Upgrade")
+	return len(values) != 1 || strings.Contains(values[0], ",") || strings.EqualFold(strings.TrimSpace(values[0]), "h2c")
+}
+
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	snapshot := g.live.Load()
 	host := hostname(r.Host)
@@ -387,6 +416,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h, ok := snapshot.handlers[host]
 	if !ok {
 		ErrorPage(w, r, http.StatusNotFound)
+		return
+	}
+	// A reverse proxy must not open a forward tunnel or let a client
+	// switch to cleartext HTTP/2 beyond the request policy.
+	if r.Method == http.MethodConnect || r.Method == http.MethodTrace || r.URL.Opaque != "" ||
+		len(r.Header.Values("Authorization")) > 1 || unsupportedUpgrade(r) {
+		ErrorPage(w, r, http.StatusForbidden)
 		return
 	}
 	if g.Blocks.Contains(clientIP(r)) {
@@ -415,6 +451,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	defer context.AfterFunc(state.ctx, cancel)()
+	// Authentication may have waited for bcrypt while an administrator
+	// disabled the service or rotated its password.
+	if state.ctx.Err() != nil || g.live.Load().state[host] != state {
+		ErrorPage(w, r, http.StatusServiceUnavailable)
+		return
+	}
 	r = r.WithContext(ctx)
 	g.Requests.Add(1)
 	g.Activity.record(host, clientIP(r), Totals{Requests: 1})
@@ -441,6 +483,10 @@ func (g *Gateway) Redirect(w http.ResponseWriter, r *http.Request) {
 	host := hostname(r.Host)
 	if g.Allows(r.Context(), host) != nil {
 		ErrorPage(w, r, http.StatusNotFound)
+		return
+	}
+	if r.Method == http.MethodConnect || r.URL.Opaque != "" || !strings.HasPrefix(r.URL.RequestURI(), "/") {
+		ErrorPage(w, r, http.StatusForbidden)
 		return
 	}
 	http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
