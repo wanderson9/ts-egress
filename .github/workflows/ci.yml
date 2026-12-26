@@ -25,15 +25,16 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Verify prebuilt frontend is current
         run: |
-          (cd web && npm ci && npm run build)
-          test -z "$(git diff -- internal/ui/dist)" || { echo "Embedded frontend assets are stale; run make frontend"; exit 1; }
+          (cd web && npm ci && npm audit --audit-level=high && npm run build)
+          test -z "$(git status --porcelain -- internal/ui/dist)" || { echo "Embedded frontend assets are stale; run make frontend"; exit 1; }
       - name: Verify Go and frontend
         run: |
-          go vet ./...
+          go mod verify
+          go vet -tags=ts_omit_logtail ./...
           go test -tags=ts_omit_logtail -race ./...
           cd web && npm run format:check && npm test
       - name: Scan Go vulnerabilities
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail ./...
 
   container:
     runs-on: ubuntu-24.04
@@ -45,10 +46,16 @@ jobs:
       - name: Build supplied container
         run: docker compose build
       - name: Verify Compose configuration
-        run: docker compose config --quiet
+        run: |
+          docker compose config --quiet
+          docker compose -f compose.release.yaml config --quiet
       - name: Exercise isolated container startup, authentication, restart, and persistence
         run: make smoke
       - name: Scan built container for HIGH and CRITICAL vulnerabilities
         run: |
           docker build -t ts-egress:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed ts-egress:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+          docker image save ts-egress:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} > "$RUNNER_TEMP/ts-egress.tar"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$RUNNER_TEMP/ts-egress.tar,dst=/input/image.tar,readonly" \
+            aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
+            image --input /input/image.tar --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed

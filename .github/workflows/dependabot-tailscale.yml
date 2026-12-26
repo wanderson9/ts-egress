@@ -1,6 +1,6 @@
 name: Auto-merge Tailscale updates
 
-# Approves Dependabot's non-major tailscale.com updates and merges them once the
+# Approves Dependabot's tailscale.com patch updates and merges them once the
 # checks required on main have passed. This runs no code from the pull request,
 # and merging does not publish anything: a release still requires a version tag.
 on:
@@ -10,7 +10,11 @@ permissions: {}
 
 jobs:
   auto-merge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == github.event.repository.default_branch
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -21,7 +25,7 @@ jobs:
         with:
           github-token: ${{ github.token }}
       - name: Approve and enable auto-merge
-        if: steps.metadata.outputs.dependency-names == 'tailscale.com' && steps.metadata.outputs.update-type != 'version-update:semver-major'
+        if: steps.metadata.outputs.dependency-names == 'tailscale.com' && steps.metadata.outputs.update-type == 'version-update:semver-patch'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}

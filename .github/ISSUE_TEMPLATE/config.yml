@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/wanderson9/ts-egress/security/advisories/new
+    about: Use a private report for unintended access, public exposure or credential disclosure.

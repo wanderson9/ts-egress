@@ -36,22 +36,28 @@ jobs:
           node-version: 24
       - name: Verify application
         run: |
-          go vet ./...
+          go mod verify
+          go vet -tags=ts_omit_logtail ./...
           go test -tags=ts_omit_logtail -race ./...
-          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail ./...
           cd web
           npm ci
+          npm audit --audit-level=high
           npm run format:check
           npm test
           npm run build
           cd ..
-          git diff --exit-code -- internal/ui/dist
+          test -z "$(git status --porcelain -- internal/ui/dist)"
       - name: Smoke test container runtime
         run: make smoke
       - name: Scan release candidate container before publishing
         run: |
           docker build -t ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 image --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}
+          docker image save ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} > "$RUNNER_TEMP/ts-egress.tar"
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,src=$RUNNER_TEMP/ts-egress.tar,dst=/input/image.tar,readonly" \
+            aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
+            image --input /input/image.tar --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
 
   reserve:
     needs: verify
@@ -87,7 +93,7 @@ jobs:
           mkdir -p release
           for arch in amd64 arm64; do
             CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o ts-egress ./cmd/ts-egress
-            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md LICENSE VERSION
+            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md LICENSE VERSION
           done
           cd release
           sha256sum *.tar.gz > SHA256SUMS

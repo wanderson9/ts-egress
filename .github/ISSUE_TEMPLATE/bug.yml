@@ -1,0 +1,23 @@
+name: Bug report
+description: Report a problem with setup, routing or the dashboard.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. [Report security problems privately](https://github.com/wanderson9/ts-egress/security/advisories/new).
+
+        Use example names and addresses. Do not upload logs, backups, settings, cookies, passwords, tokens, keys or Tailscale login links.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+      description: Include Docker or binary, host OS and architecture.
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include what you expected and the steps that led to the problem.
+    validations:
+      required: true
