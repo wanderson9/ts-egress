@@ -22,7 +22,7 @@ import (
 func TestCertificateRetryAPI(t *testing.T) {
 	g := New((&net.Dialer{}).DialContext)
 	g.Health = NewHealth(t.TempDir())
-	g.Replace([]Route{{"app.example.com", "http://server", true, "", "", false}})
+	g.Replace([]Route{{Domain: "app.example.com", Upstream: "http://server", Enabled: true}})
 	g.Health.Certificate("app.example.com", nil, errors.New("DNS validation failed"))
 	if got := g.Health.Snapshot(g.Routes())["app.example.com"].Certificate; got.Detail != "DNS validation failed" || got.Attempt != "Failed" {
 		t.Fatalf("failure diagnostic lost: %+v", got)
@@ -67,7 +67,7 @@ func TestCertificateRetryAPI(t *testing.T) {
 func TestServiceHealth(t *testing.T) {
 	dir := t.TempDir()
 	h := NewHealth(dir)
-	routes := []Route{{"app.example.com", "http://server:3000", true, "", "", false}}
+	routes := []Route{{Domain: "app.example.com", Upstream: "http://server:3000", Enabled: true}}
 	h.SetPeers(map[string]PeerHealth{"server": {State: "Offline"}})
 	h.Reconcile(routes)
 	h.ResponseForUpstream("app.example.com", "http://server:3000", "connection refused")
@@ -117,8 +117,8 @@ func TestServiceHealth(t *testing.T) {
 		t.Fatal(s)
 	}
 	h.ResponseForUpstream("app.example.com", "http://server:3000", "old upstream failure")
-	h.Reconcile([]Route{{"app.example.com", "http://new-server:3000", true, "", "", false}})
-	updated := []Route{{"app.example.com", "http://new-server:3000", true, "", "", false}}
+	h.Reconcile([]Route{{Domain: "app.example.com", Upstream: "http://new-server:3000", Enabled: true}})
+	updated := []Route{{Domain: "app.example.com", Upstream: "http://new-server:3000", Enabled: true}}
 	if s := h.Snapshot(updated)["app.example.com"]; s.LastError != "" || !s.LastResponse.IsZero() {
 		t.Fatal("upstream health carried across backend change", s)
 	}
@@ -139,7 +139,7 @@ func TestServiceHealth(t *testing.T) {
 
 func TestCertificateRetryCanBeCancelled(t *testing.T) {
 	h := NewHealth(t.TempDir())
-	h.Reconcile([]Route{{"app.example.com", "http://server:3000", true, "", "", false}})
+	h.Reconcile([]Route{{Domain: "app.example.com", Upstream: "http://server:3000", Enabled: true}})
 	h.Certificate("app.example.com", nil, errors.New("failed"))
 	h.mu.Lock()
 	h.failedAt["app.example.com"] = time.Now()
@@ -155,7 +155,7 @@ func TestCertificateRetryCanBeCancelled(t *testing.T) {
 		t.Fatal("cancelled retry request ran")
 	case <-time.After(20 * time.Millisecond):
 	}
-	if h.Snapshot([]Route{{"app.example.com", "http://server:3000", true, "", "", false}})["app.example.com"].Certificate.Attempt == "Issuing" {
+	if h.Snapshot([]Route{{Domain: "app.example.com", Upstream: "http://server:3000", Enabled: true}})["app.example.com"].Certificate.Attempt == "Issuing" {
 		t.Fatal("cancel left stale issuing status")
 	}
 }
@@ -163,7 +163,7 @@ func TestCertificateRetryCanBeCancelled(t *testing.T) {
 func TestCertificateRetryUsesServiceLifetime(t *testing.T) {
 	h := NewHealth(t.TempDir())
 	domain := "app.example.com"
-	h.Reconcile([]Route{{domain, "http://server:3000", true, "", "", false}})
+	h.Reconcile([]Route{{Domain: domain, Upstream: "http://server:3000", Enabled: true}})
 	h.Certificate(domain, nil, errors.New("failed"))
 	h.mu.Lock()
 	h.failedAt[domain] = time.Now().Add(-2 * time.Minute)
@@ -184,7 +184,7 @@ func TestCertificateRetryUsesServiceLifetime(t *testing.T) {
 func TestCancelledActiveRetryCannotRestoreRemovedRouteHealth(t *testing.T) {
 	h := NewHealth(t.TempDir())
 	domain := "app.example.com"
-	h.Reconcile([]Route{{domain, "http://server", true, "", "", false}})
+	h.Reconcile([]Route{{Domain: domain, Upstream: "http://server", Enabled: true}})
 	h.Certificate(domain, nil, errors.New("failed"))
 	h.mu.Lock()
 	h.failedAt[domain] = time.Now().Add(-2 * time.Minute)

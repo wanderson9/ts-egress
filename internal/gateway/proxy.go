@@ -18,12 +18,14 @@ import (
 )
 
 type table struct {
+	pools    map[string]peerPool
 	routes   []Route
 	handlers map[string]http.Handler
 	auth     map[string]authCredential
 	state    map[string]*routeState
 	revision uint64
 }
+type peerPool struct{ normal, upgrade *http.Transport }
 type authCredential struct{ user, password string }
 
 // maxRouteRequests stops one public service from taking every gateway-wide slot.
@@ -40,10 +42,13 @@ type routeState struct {
 }
 
 func routeFingerprint(r Route) string {
-	return r.Upstream + "\x00" + r.BasicAuthUser + "\x00" + r.BasicAuthPassword
+	return r.PeerID + "\x00" + r.Upstream + "\x00" + r.BasicAuthUser + "\x00" + r.BasicAuthPassword
 }
 
 type Gateway struct {
+	// DialPeer isolates connection reuse by stable device identity, including
+	// HTTP/2 multiplexing and health checks.
+	DialPeer            func(ctx context.Context, id, network, address string) (net.Conn, error)
 	configMu            sync.Mutex
 	live                atomic.Pointer[table]
 	transport           *http.Transport
@@ -202,18 +207,31 @@ func (g *Gateway) replace(routes []Route) {
 	if previous != nil {
 		revision = previous.revision + 1
 	}
-	t := &table{routes: append([]Route{}, routes...), handlers: make(map[string]http.Handler), auth: make(map[string]authCredential), state: make(map[string]*routeState), revision: revision}
+	t := &table{pools: map[string]peerPool{}, routes: append([]Route{}, routes...), handlers: make(map[string]http.Handler), auth: make(map[string]authCredential), state: make(map[string]*routeState), revision: revision}
 	for _, r := range routes {
 		if r.BasicAuthUser != "" {
 			t.auth[r.Domain] = authCredential{r.BasicAuthUser, r.BasicAuthPassword}
 		}
-		if !r.Enabled {
+		if !r.Enabled || g.DialPeer != nil && r.PeerID == "" {
 			continue
+		}
+		pool, ok := t.pools[r.PeerID]
+		if !ok {
+			pool = peerPool{g.transport, g.upgradeTransport}
+			if g.DialPeer != nil {
+				normal, upgrade := g.transport.Clone(), g.upgradeTransport.Clone()
+				dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+					return g.DialPeer(ctx, r.PeerID, network, address)
+				}
+				normal.DialContext, upgrade.DialContext = dial, dial
+				pool = peerPool{normal, upgrade}
+			}
+			t.pools[r.PeerID] = pool
 		}
 		target, _ := url.Parse(r.Upstream)
 		domain := r.Domain
 		var proxy http.Handler = &httputil.ReverseProxy{
-			Transport: upstreamTimeoutTransport{base: upstreamTransport{g.transport, g.upgradeTransport}, timeout: g.upstreamBodyTimeout}, BufferPool: &g.buffers,
+			Transport: upstreamTimeoutTransport{base: upstreamTransport{pool.normal, pool.upgrade}, timeout: g.upstreamBodyTimeout}, BufferPool: &g.buffers,
 			Rewrite: func(p *httputil.ProxyRequest) {
 				ip := clientIP(p.In)
 				ctx := context.WithValue(p.Out.Context(), activityIPKey{}, ip)
@@ -285,6 +303,7 @@ func (g *Gateway) replace(routes []Route) {
 	}
 	g.live.Store(t)
 	if previous != nil {
+		previous.closeIdle()
 		for domain, state := range previous.state {
 			if t.state[domain] != state {
 				state.cancel()
@@ -324,8 +343,12 @@ func stripUntrustedHeaders(header http.Header) {
 // CloseIdleConnections drops pooled upstream connections, for example after a
 // tailnet logout, so the next request dials a fresh peer.
 func (g *Gateway) CloseIdleConnections() {
-	g.transport.CloseIdleConnections()
-	g.upgradeTransport.CloseIdleConnections()
+	if g.DialPeer == nil {
+		g.transport.CloseIdleConnections()
+		g.upgradeTransport.CloseIdleConnections()
+		return
+	}
+	g.live.Load().closeIdle()
 }
 
 func (g *Gateway) Routes() []Route { return append([]Route{}, g.live.Load().routes...) }
@@ -421,4 +444,11 @@ func (g *Gateway) Redirect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+}
+
+func (t *table) closeIdle() {
+	for _, pool := range t.pools {
+		pool.normal.CloseIdleConnections()
+		pool.upgrade.CloseIdleConnections()
+	}
 }

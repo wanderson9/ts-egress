@@ -91,3 +91,42 @@ describe('Dashboard interactions', () => {
     expect(await screen.findByRole('alert')).toBeTruthy();
   });
 });
+
+it('requires deliberate selection when a device name is recycled', async () => {
+  const { ServiceEditor } = await import('./Dialogs');
+  const onSave = vi.fn();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            tailnet: {
+              peers: [{ name: 'app.mine.ts.net', id: 'new-device', ips: [], online: true }],
+            },
+          }),
+        ),
+    ),
+  );
+  render(
+    <ServiceEditor
+      route={{
+        domain: 'app.example.com',
+        enabled: true,
+        upstream: 'http://app.mine.ts.net:3000',
+        peerID: 'old-device',
+      }}
+      onSave={onSave}
+      onClose={() => {}}
+    />,
+  );
+  expect((await screen.findByRole('alert')).textContent).toContain(
+    'device at this address changed',
+  );
+  const save = screen.getByRole('button', { name: 'Update service' }) as HTMLButtonElement;
+  expect(save.disabled).toBe(true);
+  const user = userEvent.setup();
+  await user.selectOptions(screen.getByLabelText('Host'), 'app.mine.ts.net');
+  await user.click(save);
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ peerID: 'new-device' }));
+});

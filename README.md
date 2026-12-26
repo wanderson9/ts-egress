@@ -4,6 +4,12 @@ A self-hosted reverse proxy that publishes HTTP and HTTPS services from your Tai
 
 Runs as a single container or standalone binary. No host Tailscale installation, privileged container, or configuration files required.
 
+## Before upgrading from v0.2.3 to this source build
+
+**Existing routes require a one-time device selection.** Older versions saved a name or IP without a device ID. Those routes stay blocked, even if marked enabled. In Services, edit each route, verify the expected device against the Tailscale admin console, select it, and save changes. Plan for downtime. Keep a stopped, complete backup for rollback.
+
+The first successful connection binds this configuration to its stable tailnet ID. Upgrade while enrolled in the intended network. Sign back in to that network after key expiry. A replacement device with the same name or IP needs a new selection. A node key change that preserves the device ID and address or configured name needs no route edit. Devices shared across networks are excluded. If the control server does not provide stable tailnet and device IDs, routing stays blocked.
+
 ## Supported architectures
 
 | Architecture | Container | Linux binary |

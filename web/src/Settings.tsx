@@ -400,6 +400,9 @@ export function Settings() {
             {connectionError && (
               <p role="alert">{connectionError}. Previous status may be outdated.</p>
             )}
+            {!connectionError && data.tailnet.keyExpiry && (
+              <p>Gateway key expires {new Date(data.tailnet.keyExpiry).toLocaleString()}</p>
+            )}
             {connectionChecked && <p>Last checked {connectionChecked.toLocaleTimeString()}</p>}
             {data.tailnet.error && <Notice message={data.tailnet.error} />}
             <div className="actions">

@@ -1,6 +1,7 @@
 export type Route = {
   domain: string;
   upstream: string;
+  peerID?: string;
   enabled: boolean;
   basicAuthUser?: string;
   basicAuthPassword?: string;
@@ -43,12 +44,13 @@ export type SetupStatus = {
   geolocation: boolean;
   tailnet: {
     state: string;
+    keyExpiry?: string;
     authURL?: string;
     adminURL?: string;
     error?: string;
     magicDNS: boolean;
     https: boolean;
-    peers: { name: string; ips: string[]; online: boolean }[];
+    peers: { id?: string; name: string; ips: string[]; online: boolean }[];
   };
 };
 export async function api<T>(

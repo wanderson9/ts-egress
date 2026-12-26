@@ -2,8 +2,11 @@ package main
 
 import (
 	"errors"
+	"net"
 	"net/netip"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"tailscale.com/ipn/ipnstate"
@@ -32,7 +35,7 @@ func localName(name, suffix string) bool {
 }
 
 func eligiblePeer(p *ipnstate.PeerStatus, suffix string) bool {
-	return !expired(p) && p.InNetworkMap && !p.ShareeNode && p.AltSharerUserID == 0 && localName(p.DNSName, suffix) && len(p.TailscaleIPs) > 0
+	return !expired(p) && p.ID != "" && p.InNetworkMap && !p.ShareeNode && p.AltSharerUserID == 0 && localName(p.DNSName, suffix) && len(p.TailscaleIPs) > 0
 }
 
 func peerIP(ip netip.Addr) bool {
@@ -46,4 +49,76 @@ func adminLogin(settings setup.Settings, suffix string, node *tailcfg.Node, prof
 		return "", errors.New("authorized tailnet user required")
 	}
 	return profile.LoginName, nil
+}
+
+// track established sockets as well as idle transports. HTTP/2 and WebSocket
+// connections can otherwise outlive the network identity they were opened on.
+type peerConn struct {
+	net.Conn
+	rt     *runtime
+	id, ip string
+	once   sync.Once
+}
+
+func (c *peerConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		c.rt.mu.Lock()
+		delete(c.rt.conns, c)
+		c.rt.mu.Unlock()
+		err = c.Conn.Close()
+	})
+	return err
+}
+
+func (rt *runtime) retireConnections(peers []setup.Peer) {
+	valid := map[string]string{}
+	for _, p := range peers {
+		for _, ip := range p.IPs {
+			valid[ip] = p.ID
+		}
+	}
+	rt.mu.Lock()
+	if peers == nil {
+		rt.epoch++
+	}
+	var obsolete []*peerConn
+	for c := range rt.conns {
+		if valid[c.ip] != c.id {
+			obsolete = append(obsolete, c)
+		}
+	}
+	rt.mu.Unlock()
+	for _, c := range obsolete {
+		c.Close()
+	}
+}
+
+// Verify the socket is sourced from tsnet and the destination still belongs
+// to the selected device after Dial, before sending HTTP or TLS bytes.
+func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id, ip string) (net.Conn, error) {
+	local, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok || !rt.trusted(st) || !slices.Contains(st.TailscaleIPs, local.AddrPort().Addr().Unmap()) {
+		conn.Close()
+		return nil, errors.New("cannot verify Tailscale connection")
+	}
+	for _, p := range st.Peer {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id || !slices.Contains(p.TailscaleIPs, netip.MustParseAddr(ip)) {
+			continue
+		}
+		rt.mu.Lock()
+		if epoch != rt.epoch || rt.loggingOut {
+			rt.mu.Unlock()
+			break
+		}
+		c := &peerConn{Conn: conn, rt: rt, id: id, ip: ip}
+		if rt.conns == nil {
+			rt.conns = map[*peerConn]bool{}
+		}
+		rt.conns[c] = true
+		rt.mu.Unlock()
+		return c, nil
+	}
+	conn.Close()
+	return nil, errors.New("Tailscale device changed during connection")
 }

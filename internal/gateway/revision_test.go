@@ -3,8 +3,8 @@ package gateway
 import "testing"
 
 func TestRevisionRejectsPreRestartEdits(t *testing.T) {
-	old := []Route{{"app.example.com", "http://old:3000", true, "", "", false}}
-	current := []Route{{"app.example.com", "http://new:3000", true, "", "", false}}
+	old := []Route{{Domain: "app.example.com", Upstream: "http://old:3000", Enabled: true}}
+	current := []Route{{Domain: "app.example.com", Upstream: "http://new:3000", Enabled: true}}
 	first := New(nil)
 	first.Replace(old)
 	stale := first.Revision()

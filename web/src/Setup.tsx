@@ -28,6 +28,7 @@ export function Setup() {
   const [waitingForLogin, setWaitingForLogin] = useState(false);
   const [requestedLoginURL, setRequestedLoginURL] = useState<string>();
   const [device, setDevice] = useState('');
+  const [deviceID, setDeviceID] = useState<string>();
   const [domain, setDomain] = useState('');
   const [port, setPort] = useState('3000');
   const [protocol, setProtocol] = useState('http');
@@ -159,7 +160,7 @@ export function Setup() {
     adminURL = safeHTTPS(tailnet?.adminURL);
   const peers = tailnet?.peers ?? [];
   const chosenDevice = device;
-  const selectedPeer = peers.find((p) => (p.name || p.ips[0]) === device);
+  const selectedPeer = peers.find((p) => (p.name || p.ips[0]) === device && p.id === deviceID);
   const ready =
     tailnet?.state === 'connected' &&
     !tailnet.authURL &&
@@ -273,6 +274,7 @@ export function Setup() {
           ...data.routes,
           {
             domain: normalized,
+            peerID: selectedPeer.id,
             upstream: `${protocol}://${host}:${port}`,
             enabled: true,
           },
@@ -339,6 +341,7 @@ export function Setup() {
             {!session.claimed && (
               <Field
                 label="Setup token"
+                type="password"
                 description="Read setup-token in the state directory. For Docker, run docker compose exec ts-egress cat /data/setup-token"
                 autoComplete="off"
                 isRequired
@@ -665,15 +668,17 @@ export function Setup() {
               />
               <label className="native-field">
                 Tailnet device
-                <select value={chosenDevice} onChange={(e) => setDevice(e.target.value)}>
+                <select
+                  value={selectedPeer ? chosenDevice : ''}
+                  onChange={(e) => {
+                    setDevice(e.target.value);
+                    setDeviceID(peers.find((p) => (p.name || p.ips[0]) === e.target.value)?.id);
+                  }}
+                >
                   <option value="" disabled>
                     Choose a device
                   </option>
-                  {device && !selectedPeer && (
-                    <option value={device} disabled>
-                      {device} (no longer visible)
-                    </option>
-                  )}
+
                   {peers.map((peer) => (
                     <option key={peer.name || peer.ips[0]} value={peer.name || peer.ips[0]}>
                       {peer.name || peer.ips[0]} · {peer.online ? 'online' : 'offline'}
@@ -685,9 +690,11 @@ export function Setup() {
                 <span>
                   {selectedPeer
                     ? selectedPeer.ips.join(' · ')
-                    : peers.length
-                      ? ''
-                      : 'No devices found.'}
+                    : device
+                      ? 'Device changed or unavailable. Verify your selection.'
+                      : peers.length
+                        ? ''
+                        : 'No devices found.'}
                 </span>
                 <Button className="secondary" isDisabled={refreshing} onPress={refreshDevices}>
                   {refreshing ? 'Refreshing…' : 'Refresh devices'}

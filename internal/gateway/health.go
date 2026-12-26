@@ -13,6 +13,7 @@ import (
 )
 
 type PeerHealth struct {
+	ID     string `json:"-"`
 	State  string `json:"state"`
 	Detail string `json:"detail,omitempty"`
 }
@@ -399,6 +400,10 @@ func (h *Health) Snapshot(routes []Route) map[string]ServiceHealth {
 		if u != nil {
 			if p, ok := h.peers[u.Hostname()]; ok {
 				v.Host = p
+				if r.PeerID != "" && p.ID != r.PeerID {
+					v.Host = PeerHealth{State: "Device changed", Detail: "Select the replacement device in Edit service."}
+					v.Backend = BackendHealth{State: "Unknown"}
+				}
 			} else if len(h.peers) > 0 {
 				v.Host = PeerHealth{State: "Not found"}
 			}

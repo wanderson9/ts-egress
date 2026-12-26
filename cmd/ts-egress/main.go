@@ -44,6 +44,9 @@ type runtime struct {
 	mu            sync.RWMutex
 	authMu        sync.Mutex
 	ts            tailnetNode
+	conns         map[*peerConn]bool
+	epoch         uint64
+	loggingOut    bool
 	status        setup.Status
 	starting      bool
 	admin         *http.Server
@@ -146,6 +149,7 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		return
 	}
 	defer func() { _ = ts.Close() }()
+	defer rt.retireConnections(nil)
 	lc, err := ts.LocalClient()
 	if err != nil {
 		fail(err)
@@ -310,6 +314,11 @@ func (rt *runtime) Logout(ctx context.Context) (logoutErr error) {
 	if err != nil {
 		return err
 	}
+	rt.mu.Lock()
+	rt.loggingOut = true
+	rt.mu.Unlock()
+	defer func() { rt.mu.Lock(); rt.loggingOut = false; rt.mu.Unlock() }()
+	rt.retireConnections(nil)
 	if err := lc.Logout(ctx); err != nil {
 		return err
 	}
@@ -390,7 +399,7 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) {
 			continue
 		}
-		peer := setup.Peer{Name: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, IPs: []string{}}
+		peer := setup.Peer{ID: string(p.ID), Name: strings.TrimSuffix(p.DNSName, "."), Online: p.Online, IPs: []string{}}
 		for _, ip := range p.TailscaleIPs {
 			peer.IPs = append(peer.IPs, ip.String())
 		}
@@ -398,13 +407,14 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 	}
 	return v
 }
-func (rt *runtime) Dial(ctx context.Context, network, address string) (net.Conn, error) {
+func (rt *runtime) dialPeer(ctx context.Context, id, network, address string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	rt.mu.RLock()
 	ts := rt.ts
+	epoch, loggingOut := rt.epoch, rt.loggingOut
 	rt.mu.RUnlock()
-	if ts == nil {
+	if ts == nil || loggingOut {
 		return nil, errors.New("tailnet not connected")
 	}
 	host, port, err := net.SplitHostPort(address)
@@ -419,11 +429,11 @@ func (rt *runtime) Dial(ctx context.Context, network, address string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
-	if !rt.trusted(st) {
-		return nil, errors.New("gateway is not connected to its original tailnet")
+	if id == "" || !rt.trusted(st) {
+		return nil, errors.New("missing device identity or unverified tailnet")
 	}
 	for k, p := range st.Peer {
-		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id {
 			delete(st.Peer, k)
 		}
 	}
@@ -431,7 +441,16 @@ func (rt *runtime) Dial(ctx context.Context, network, address string) (net.Conn,
 	if err != nil {
 		return nil, err
 	}
-	return ts.Dial(ctx, network, net.JoinHostPort(ip, port))
+	conn, err := ts.Dial(ctx, network, net.JoinHostPort(ip, port))
+	if err != nil {
+		return nil, err
+	}
+	st, err = lc.Status(ctx)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return rt.track(conn, st, epoch, id, ip)
 }
 
 // ownerLogin returns the account that authorized this node. A tagged node belongs
@@ -515,7 +534,8 @@ func run() error {
 	defer stop()
 	rt := &runtime{ctx: ctx, store: store, stateDir: *state, status: setup.Status{State: "not-connected"}, done: make(chan struct{})}
 	rt.geo = geo
-	g := gateway.New(rt.Dial)
+	g := gateway.New(nil)
+	g.DialPeer = rt.dialPeer
 	g.RetryContext = ctx
 	g.Admission = gateway.NewAdmission(512)
 	g.Geo = geo
@@ -540,13 +560,14 @@ func run() error {
 				return
 			case <-tick.C:
 				st := rt.Status(ctx)
+				rt.retireConnections(st.Peers)
 				peers := map[string]gateway.PeerHealth{}
 				for _, p := range st.Peers {
 					state := "Offline"
 					if p.Online {
 						state = "Online"
 					}
-					v := gateway.PeerHealth{State: state, Detail: "Tailscale host status; service availability is not probed"}
+					v := gateway.PeerHealth{ID: p.ID, State: state, Detail: "Tailscale host status; service availability is not probed"}
 					peers[p.Name] = v
 					peers[strings.Split(p.Name, ".")[0]] = v
 					for _, ip := range p.IPs {

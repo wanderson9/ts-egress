@@ -34,7 +34,7 @@ func TestProbePublicHostAndUpstreamTLS(t *testing.T) {
 			g := New((&net.Dialer{}).DialContext)
 			defer g.CloseIdleConnections()
 			g.Health = NewHealth(t.TempDir())
-			routes := []Route{{"app.example.com", backend.URL, true, "", "", false}}
+			routes := []Route{{Domain: "app.example.com", Upstream: backend.URL, Enabled: true}}
 			g.Replace(routes)
 			// Trust the upstream certificate, which is not valid for the public domain.
 			g.checkBackends(context.Background(), backend.Client())

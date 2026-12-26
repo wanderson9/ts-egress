@@ -91,7 +91,7 @@ func TestDashboardMembership(t *testing.T) {
 	}
 }
 func TestPeerMembership(t *testing.T) {
-	p := &ipnstate.PeerStatus{InNetworkMap: true, DNSName: "backend.mine.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.70.1.1")}}
+	p := &ipnstate.PeerStatus{ID: "device1", InNetworkMap: true, DNSName: "backend.mine.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.70.1.1")}}
 	if !eligiblePeer(p, "mine.ts.net") || eligiblePeer(p, "other.ts.net") {
 		t.Fatal("incorrect membership")
 	}

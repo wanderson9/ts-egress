@@ -22,6 +22,7 @@ type Route struct {
 	Enabled           bool   `json:"enabled"`
 	BasicAuthUser     string `json:"basicAuthUser,omitempty"`
 	BasicAuthPassword string `json:"basicAuthPassword,omitempty"`
+	PeerID            string `json:"peerID,omitempty"`
 	BasicAuth         bool   `json:"basicAuth,omitempty"`
 }
 
@@ -45,6 +46,9 @@ func Validate(routes []Route) error {
 	}
 	seen := map[string]bool{}
 	for _, r := range routes {
+		if len(r.PeerID) > 128 || strings.ContainsAny(r.PeerID, "\x00\r\n") {
+			return errors.New("invalid Tailscale device ID")
+		}
 		if r.BasicAuth && r.BasicAuthUser == "" {
 			return errors.New("basic authentication requires credentials")
 		}

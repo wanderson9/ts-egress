@@ -34,7 +34,7 @@ func writeCachedHealthCert(t *testing.T, dir, domain string, serial int64, expir
 
 func TestCertificateRefreshDoesNotBlockHealthUpdates(t *testing.T) {
 	h := NewHealth(t.TempDir())
-	route := Route{"app.example.test", "http://backend", true, "", "", false}
+	route := Route{Domain: "app.example.test", Upstream: "http://backend", Enabled: true}
 	h.Reconcile([]Route{route})
 	// A queued or slow certificate refresh must not own the shared health lock.
 	h.cacheMu.Lock()
@@ -55,7 +55,7 @@ func TestCertificateRefreshDoesNotBlockHealthUpdates(t *testing.T) {
 func TestReconcilePrunesCertificateMetadata(t *testing.T) {
 	h := NewHealth(t.TempDir())
 	for i := 0; i < 20; i++ {
-		route := Route{fmt.Sprintf("app%d.example.test", i), "http://backend", true, "", "", false}
+		route := Route{Domain: fmt.Sprintf("app%d.example.test", i), Upstream: "http://backend", Enabled: true}
 		h.Reconcile([]Route{route})
 		job := h.StartIssuance(route.Domain)
 		h.Snapshot([]Route{route})
@@ -70,7 +70,7 @@ func TestReconcilePrunesCertificateMetadata(t *testing.T) {
 func TestCachedHandshakeRemovalStillInvalidatesItsCallback(t *testing.T) {
 	dir := t.TempDir()
 	h := NewHealth(dir)
-	route := Route{"cached-remove.example.test", "http://backend", true, "", "", false}
+	route := Route{Domain: "cached-remove.example.test", Upstream: "http://backend", Enabled: true}
 	h.Reconcile([]Route{route})
 	writeCachedHealthCert(t, dir, route.Domain, 1, time.Now().Add(time.Hour))
 	old := h.StartIssuance(route.Domain)
@@ -89,7 +89,7 @@ func TestCachedHandshakeRemovalStillInvalidatesItsCallback(t *testing.T) {
 func TestOldIssuanceCompletionIgnoredAfterRemoveAndReadd(t *testing.T) {
 	h := NewHealth(t.TempDir())
 	domain := "old.example.test"
-	route := Route{domain, "http://backend", true, "", "", false}
+	route := Route{Domain: domain, Upstream: "http://backend", Enabled: true}
 	h.Reconcile([]Route{route})
 	old := h.StartIssuance(domain)
 	h.Reconcile(nil)
@@ -103,7 +103,7 @@ func TestOldIssuanceCompletionIgnoredAfterRemoveAndReadd(t *testing.T) {
 
 func TestOldIssuanceCannotFinishReplacementJob(t *testing.T) {
 	h := NewHealth(t.TempDir())
-	route := Route{"replace.example.test", "http://backend", true, "", "", false}
+	route := Route{Domain: "replace.example.test", Upstream: "http://backend", Enabled: true}
 	h.Reconcile([]Route{route})
 	old := h.StartIssuance(route.Domain)
 	h.Reconcile(nil)
@@ -129,7 +129,7 @@ func TestCachedIssuanceFinishDoesNotClearOtherIssuingAttempt(t *testing.T) {
 	h.mu.Lock()
 	h.cacheRefreshed[domain] = time.Time{}
 	h.mu.Unlock()
-	if got := h.Snapshot([]Route{{domain, "http://backend", true, "", "", false}})[domain].Certificate.State; got != "Valid" {
+	if got := h.Snapshot([]Route{{Domain: domain, Upstream: "http://backend", Enabled: true}})[domain].Certificate.State; got != "Valid" {
 		t.Fatalf("cache not loaded: %s", got)
 	}
 	h.Issuing(domain) // e.g. an independent retry job owns this attempt state.
@@ -139,7 +139,7 @@ func TestCachedIssuanceFinishDoesNotClearOtherIssuingAttempt(t *testing.T) {
 	cached := h.StartIssuance(domain)
 	cached.Complete(h, &tls.Certificate{Certificate: [][]byte{der}}, nil)
 	cached.Finish(h)
-	if got := h.Snapshot([]Route{{domain, "http://backend", true, "", "", false}})[domain].Certificate.Attempt; got != "Issuing" {
+	if got := h.Snapshot([]Route{{Domain: domain, Upstream: "http://backend", Enabled: true}})[domain].Certificate.Attempt; got != "Issuing" {
 		t.Fatalf("cached request cleared other attempt: %q", got)
 	}
 }
@@ -147,7 +147,7 @@ func TestCachedIssuanceFinishDoesNotClearOtherIssuingAttempt(t *testing.T) {
 func TestCertificateDiskCacheRefreshesRenewalAndExpiry(t *testing.T) {
 	dir := t.TempDir()
 	domain := "renew.example.test"
-	routes := []Route{{domain, "http://backend", true, "", "", false}}
+	routes := []Route{{Domain: domain, Upstream: "http://backend", Enabled: true}}
 	h := NewHealth(dir)
 	writeCachedHealthCert(t, dir, domain, 1, time.Now().Add(24*time.Hour))
 	if got := h.Snapshot(routes)[domain].Certificate; got.State != "Valid" {

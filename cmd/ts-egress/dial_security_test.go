@@ -12,7 +12,12 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/types/key"
+	"ts-egress/internal/setup"
 )
+
+type testPeerConn struct{ net.Conn }
+
+func (testPeerConn) LocalAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP("100.100.1.1")} }
 
 type recordingDialNode struct {
 	readyNode
@@ -23,13 +28,13 @@ func (n *recordingDialNode) Dial(_ context.Context, network, address string) (ne
 	n.addresses = append(n.addresses, network+" "+address)
 	a, b := net.Pipe()
 	b.Close()
-	return a, nil
+	return testPeerConn{a}, nil
 }
 
 // Exercise the production dialer, not the unrestricted dialer used by proxy tests.
 func TestDialSecurityBoundary(t *testing.T) {
-	status := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSSuffix: "example.ts.net"}, Peer: map[key.NodePublic]*ipnstate.PeerStatus{
-		{}: {InNetworkMap: true, DNSName: "backend.example.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.2")}},
+	status := &ipnstate.Status{TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.1")}, BackendState: "Running", Self: &ipnstate.PeerStatus{}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSSuffix: "example.ts.net"}, Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		{}: {ID: "device1", InNetworkMap: true, DNSName: "backend.example.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.2")}},
 	}}
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(status)
@@ -40,7 +45,7 @@ func TestDialSecurityBoundary(t *testing.T) {
 	}}}}
 	rt := &runtime{ts: node, store: enrolledStore(t)}
 	for _, host := range []string{"backend", "BACKEND.EXAMPLE.TS.NET", "100.100.1.2"} {
-		conn, err := rt.Dial(context.Background(), "tcp", net.JoinHostPort(host, "8080"))
+		conn, err := rt.dialPeer(context.Background(), "device1", "tcp", net.JoinHostPort(host, "8080"))
 		if err != nil {
 			t.Fatalf("known peer %q rejected: %v", host, err)
 		}
@@ -50,8 +55,14 @@ func TestDialSecurityBoundary(t *testing.T) {
 		}
 	}
 	before := len(node.addresses)
+	for _, id := range []string{"", "previous-device"} {
+		if conn, err := rt.dialPeer(context.Background(), id, "tcp", "backend:8080"); err == nil {
+			conn.Close()
+			t.Fatal("accepted a recycled hostname")
+		}
+	}
 	for _, host := range []string{"127.0.0.1", "169.254.169.254", "10.0.0.1", "100.100.100.100", "100.100.1.3", "evil.example", "backend.evil.example", "::1"} {
-		if conn, err := rt.Dial(context.Background(), "tcp", net.JoinHostPort(host, "80")); err == nil {
+		if conn, err := rt.dialPeer(context.Background(), "device1", "tcp", net.JoinHostPort(host, "80")); err == nil {
 			conn.Close()
 			t.Errorf("non-peer %q accepted", host)
 		}
@@ -98,4 +109,37 @@ func TestPeerAddressRespectsExplicitIPv6(t *testing.T) {
 	if got, err := peerAddress(peers, v4); err != nil || got != v4 {
 		t.Fatalf("explicit IPv4 resolved to %q, %v; want %q", got, err, v4)
 	}
+}
+
+func TestPeerConnectionRetirement(t *testing.T) {
+	rt := &runtime{store: enrolledStore(t)}
+	ip := "100.100.1.2"
+	st := &ipnstate.Status{BackendState: "Running", Self: &ipnstate.PeerStatus{}, TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.100.1.1")}, CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSSuffix: "mine.ts.net"}, Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+		{}: {ID: "device", InNetworkMap: true, DNSName: "app.mine.ts.net.", TailscaleIPs: []netip.Addr{netip.MustParseAddr(ip)}},
+	}}
+	dial := func(epoch uint64, ok bool) {
+		a, b := net.Pipe()
+		t.Cleanup(func() { b.Close() })
+		_, err := rt.track(testPeerConn{a}, st, epoch, "device", ip)
+		if (err == nil) != ok {
+			t.Fatalf("epoch %d: %v", epoch, err)
+		}
+	}
+	dial(0, true)
+	rt.retireConnections([]setup.Peer{{ID: "device", IPs: []string{ip}}})
+	if len(rt.conns) != 1 {
+		t.Fatal("closed unchanged peer")
+	}
+	rt.retireConnections([]setup.Peer{{ID: "other", IPs: []string{ip}}})
+	if len(rt.conns) != 0 {
+		t.Fatal("retained recycled address")
+	}
+	dial(0, true)
+	rt.retireConnections(nil)
+	if len(rt.conns) != 0 {
+		t.Fatal("logout retained connection")
+	}
+	dial(0, false)
+	st.Peer[key.NodePublic{}].ID = "replacement"
+	dial(1, false)
 }

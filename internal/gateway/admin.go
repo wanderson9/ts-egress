@@ -228,7 +228,7 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		var routes []Route
-		if err := dec.Decode(&routes); err != nil {
+		if err := dec.Decode(&routes); err != nil || routes == nil {
 			http.Error(w, "invalid route JSON", 400)
 			return
 		}
@@ -267,7 +267,17 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		}
 		// Merge only from the same snapshot that the revision protects.
 		oldRoutes := g.Routes()
+		legacy := map[string]string{}
+		for _, old := range oldRoutes {
+			if old.Enabled && old.PeerID == "" {
+				legacy[old.Domain] = old.Upstream
+			}
+		}
 		for i := range routes {
+			if g.DialPeer != nil && routes[i].Enabled && routes[i].PeerID == "" && legacy[routes[i].Domain] != routes[i].Upstream {
+				http.Error(w, "edit "+routes[i].Domain+" and select its Tailscale device before enabling it", 400)
+				return
+			}
 			if routes[i].BasicAuthUser != "" && routes[i].BasicAuthPassword == "" {
 				for _, old := range oldRoutes {
 					if old.Domain == routes[i].Domain && old.BasicAuthUser != "" && old.BasicAuthUser == routes[i].BasicAuthUser {

@@ -125,6 +125,7 @@ export function Dashboard() {
           : {}),
       });
       persisted = true;
+      setRoutes((current) => current.map(({ basicAuthPassword, ...route }) => route));
       const data = await api<Status>('/api/status');
       accept(data);
       setRevision(data.revision);
@@ -239,7 +240,7 @@ export function Dashboard() {
                 const open = expanded.includes(route.domain),
                   total = sites[route.domain],
                   state = dirty ? undefined : health[route.domain],
-                  cert = state?.certificate;
+                  cert = statusError ? undefined : state?.certificate;
                 return (
                   <Fragment key={route.domain}>
                     <tr>
@@ -272,6 +273,10 @@ export function Dashboard() {
                             }
                           />{' '}
                           {route.upstream}
+                          {route.basicAuth && ' · Basic auth'}
+                          {!route.peerID && route.enabled && (
+                            <span className="error"> · Blocked — select a device in Edit</span>
+                          )}
                         </small>
                       </th>
                       <td>

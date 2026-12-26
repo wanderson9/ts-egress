@@ -49,6 +49,7 @@ export function ServiceEditor({
       original?.port || (original?.protocol === 'https:' ? '443' : route ? '80' : '3000'),
     ),
     [protocol, setProtocol] = useState(original?.protocol === 'https:' ? 'https' : 'http');
+  const [peerID, setPeerID] = useState(route?.peerID);
   const [domainError, setDomainError] = useState('');
   const [authUser, setAuthUser] = useState(route?.basicAuthUser ?? ''),
     [authPassword, setAuthPassword] = useState('');
@@ -75,10 +76,18 @@ export function ServiceEditor({
       peer.name === host || peer.name.split('.')[0] === host || peer.ips.includes(host);
     return {
       value: matches ? host : peer.name || peer.ips[0],
+      id: peer.id,
       label: `${peer.name || peer.ips[0]}${peer.online ? '' : ' (offline)'}`,
     };
   });
-  const missing = !!host && !options.some((option) => option.value === host);
+  const current = options.find((option) => option.value === host);
+  const missing = !!host && !current;
+  const changed = !!current && current.id !== peerID;
+  const needsSelection = changed || (!!route && !peerID && missing);
+  const keepPassword =
+    !!route?.basicAuth &&
+    route.domain === domain.trim().toLowerCase() &&
+    route.basicAuthUser === authUser.trim();
   return (
     <Popup title={route ? 'Edit service' : 'Add service'} onClose={onClose}>
       <Form
@@ -92,14 +101,24 @@ export function ServiceEditor({
             return;
           }
           setDomainError('');
-          if (!host || !/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) return;
+          if (
+            loading ||
+            needsSelection ||
+            !host ||
+            !/^\d+$/.test(port) ||
+            Number(port) < 1 ||
+            Number(port) > 65535
+          )
+            return;
           const address = host.includes(':') ? `[${host}]` : host;
           onSave({
             domain: normalizedDomain,
+            peerID,
             upstream: `${protocol}://${address}:${port}`,
             enabled: route?.enabled ?? true,
             basicAuthUser: authUser.trim() || undefined,
-            basicAuthPassword: authPassword || undefined,
+            basicAuthPassword:
+              authPassword || (keepPassword ? route?.basicAuthPassword : undefined),
             basicAuth: !!authUser.trim(),
           });
         }}
@@ -121,11 +140,19 @@ export function ServiceEditor({
         )}
         <label className="native-field">
           Host
-          <select required value={host} onChange={(e) => setHost(e.target.value)}>
+          <select
+            required
+            value={needsSelection ? '' : host}
+            onChange={(e) => {
+              const value = e.target.value;
+              setHost(value);
+              setPeerID(options.find((option) => option.value === value)?.id);
+            }}
+          >
             <option value="" disabled>
               {loading ? 'Loading hosts…' : 'Select a host'}
             </option>
-            {missing && <option value={host}>{host} (not currently visible)</option>}
+            {missing && peerID && <option value={host}>{host} (not currently visible)</option>}
             {options.map((option) => (
               <option key={option.value} value={option.value}>
                 {option.label}
@@ -133,6 +160,14 @@ export function ServiceEditor({
             ))}
           </select>
         </label>
+        {!loading && needsSelection && (
+          <p role="alert" className="warning">
+            {peerID
+              ? 'The device at this address changed.'
+              : 'This service has no saved device ID.'}{' '}
+            Verify the device before selecting it. Requests are blocked until you save.
+          </p>
+        )}
         <div className="device-details">
           <span>{error || (!loading && !peers.length ? 'No hosts found.' : '')}</span>
           <Button className="secondary" isDisabled={loading} onPress={load}>
@@ -143,9 +178,10 @@ export function ServiceEditor({
           <legend>HTTP Basic authentication</legend>
           <Field label="Username" value={authUser} onChange={setAuthUser} />
           <Field
-            label={route?.basicAuth ? 'New password (leave blank to keep)' : 'Password'}
+            label={keepPassword ? 'New password (leave blank to keep)' : 'Password'}
+            isRequired={!!authUser.trim() && !keepPassword}
             type="password"
-            description="At least 12 bytes."
+            description="12–72 bytes."
             minLength={12}
             maxLength={72}
             autoComplete="new-password"
@@ -175,7 +211,7 @@ export function ServiceEditor({
           <Button className="secondary" onPress={onClose}>
             Cancel
           </Button>
-          <Button type="submit" isDisabled={!host || loading}>
+          <Button type="submit" isDisabled={!host || loading || needsSelection}>
             {route ? 'Update service' : 'Add service'}
           </Button>
         </div>

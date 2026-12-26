@@ -35,6 +35,7 @@ func (g *Gateway) MonitorBackends(ctx context.Context) {
 }
 
 func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
+	snapshot := g.live.Load()
 	jobs := make(chan Route)
 	done := make(chan struct{}, backendProbeWorkers)
 	for range backendProbeWorkers {
@@ -51,7 +52,11 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 					req.Host = route.Domain
 					req.Header.Set("User-Agent", "ts-egress-health/1")
 					var resp *http.Response
-					resp, err = client.Do(req)
+					probeClient := *client
+					if g.DialPeer != nil {
+						probeClient.Transport = snapshot.pools[route.PeerID].normal
+					}
+					resp, err = probeClient.Do(req)
 					if err == nil {
 						resp.Body.Close()
 						v.Detail = resp.Status
@@ -69,7 +74,7 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 				v.Checked = time.Now()
 				if ctx.Err() == nil && g.Health != nil {
 					g.Health.mu.Lock()
-					if g.Health.upstreams[route.Domain] == route.Upstream {
+					if g.live.Load().state[route.Domain] == snapshot.state[route.Domain] && g.Health.upstreams[route.Domain] == route.Upstream {
 						s := g.Health.services[route.Domain]
 						s.Backend = v
 						g.Health.services[route.Domain] = s
@@ -79,8 +84,8 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 			}
 		}()
 	}
-	for _, route := range g.Routes() {
-		if !route.Enabled {
+	for _, route := range snapshot.routes {
+		if snapshot.state[route.Domain] == nil {
 			continue
 		}
 		select {

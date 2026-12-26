@@ -30,6 +30,7 @@ type Status struct {
 	HTTPS     bool       `json:"https"`
 }
 type Peer struct {
+	ID     string   `json:"id"`
 	Name   string   `json:"name"`
 	IPs    []string `json:"ips"`
 	Online bool     `json:"online"`
