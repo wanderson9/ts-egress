@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"ts-egress/internal/gateway"
 	"ts-egress/internal/setup"
 )
 
@@ -44,9 +46,9 @@ func TestLocalTailnet(t *testing.T) {
 	t.Cleanup(func() { netns.SetEnabled(true) })
 	relay := derpserver.New(key.NewNode(), logger.Discard)
 	t.Cleanup(func() { relay.Close() })
-	server := httptest.NewTLSServer(derpserver.Handler(relay))
-	t.Cleanup(server.Close)
-	addr := server.Listener.Addr().(*net.TCPAddr)
+	relayServer := httptest.NewTLSServer(derpserver.Handler(relay))
+	t.Cleanup(relayServer.Close)
+	addr := relayServer.Listener.Addr().(*net.TCPAddr)
 	stun, stopSTUN := stuntest.ServeWithPacketListener(t, loopbackSTUN{})
 	t.Cleanup(stopSTUN)
 	control := &testcontrol.Server{
@@ -139,19 +141,59 @@ func TestLocalTailnet(t *testing.T) {
 	if host, origin := rt.adminHost(ctx, lc); host != "gateway.example.ts.net" || origin != "https://"+host {
 		t.Fatalf("wrong host %q, %q", host, origin)
 	}
-	src := net.JoinHostPort(backend.TailscaleIPs[0].String(), "1234")
-	if _, err := rt.identifyAdmin(ctx, lc, src); err == nil {
-		t.Fatal("unlisted member admitted")
+	// Use the actual remote socket address for WhoIs. The test control server
+	// cannot issue HTTPS certificates, so serve HTTP inside this test tailnet.
+	dashboard, err := node.Listen("tcp", ":443")
+	if err != nil {
+		t.Fatal(err)
 	}
+	rt.gateway = gateway.New(nil)
+	rt.setup = setup.New(store, rt)
+	rt.admin = server(rt.gateway.AdminWithHost(filepath.Join(dir, "routes.json"),
+		func() (string, string) { return rt.adminHost(ctx, lc) },
+		func(ctx context.Context, addr string) (string, error) { return rt.identifyAdmin(ctx, lc, addr) },
+		rt.setup.Tailnet()))
+	go rt.admin.Serve(dashboard)
+	t.Cleanup(func() { rt.admin.Close() })
+	client := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return app.Dial(ctx, network, net.JoinHostPort(after.TailscaleIPs[0].String(), "443"))
+	}}
+	defer client.CloseIdleConnections()
+	checkAdmin := func(want int, actor string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, "GET", "http://gateway.example.ts.net/api/setup/status", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Tailscale-User-Login", "spoofed@example.com")
+		resp, err := client.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, err := io.ReadAll(resp.Body)
+		if err != nil || resp.StatusCode != want {
+			t.Fatalf("dashboard returned %d, want %d (%v)", resp.StatusCode, want, err)
+		}
+		if want == http.StatusOK {
+			var result struct {
+				Identity string       `json:"identity"`
+				Tailnet  setup.Status `json:"tailnet"`
+			}
+			if json.Unmarshal(data, &result) != nil || result.Identity != actor || result.Tailnet.AuthURL != "" ||
+				result.Tailnet.AdminURL != "https://gateway.example.ts.net" {
+				t.Fatal("incorrect dashboard identity or status")
+			}
+		}
+	}
+	checkAdmin(http.StatusForbidden, "")
 	login := ownerLogin(backend)
 	settings := rt.store.Get()
 	settings.Admins = []string{login}
 	if err := rt.store.Update(settings); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := rt.identifyAdmin(ctx, lc, src); err != nil || got != login {
-		t.Fatalf("authorized member rejected: %q, %v", got, err)
-	}
+	checkAdmin(http.StatusOK, login)
 	// A tagged service can receive traffic, but has no human login.
 	peer := control.Node(backend.Self.PublicKey)
 	peer.Tags = []string{"tag:app"}
@@ -160,9 +202,7 @@ func TestLocalTailnet(t *testing.T) {
 		st, err := lc.Status(ctx)
 		return err == nil && st.Peer[peer.Key] != nil && st.Peer[peer.Key].Tags != nil
 	})
-	if _, err := rt.identifyAdmin(ctx, lc, src); err == nil {
-		t.Fatal("tagged node retained dashboard access")
-	}
+	checkAdmin(http.StatusForbidden, "")
 	id := string(backend.Self.ID)
 	tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return rt.dialPeer(ctx, id, network, addr)
@@ -187,9 +227,7 @@ func TestLocalTailnet(t *testing.T) {
 		st := rt.Status(ctx)
 		return st.State == "connected" && len(st.Peers) == 0
 	})
-	if _, err := rt.identifyAdmin(ctx, lc, src); err == nil {
-		t.Fatal("shared-in device retained dashboard access")
-	}
+	checkAdmin(http.StatusForbidden, "")
 	rt.retireConnections(rt.Status(ctx).Peers)
 	if resp, err := tr.RoundTrip(req.Clone(ctx)); err == nil {
 		resp.Body.Close()
