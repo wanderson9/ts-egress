@@ -17,10 +17,11 @@ COPY --from=frontend /src/internal/ui/dist ./internal/ui/dist
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o /ts-egress ./cmd/ts-egress
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && addgroup -g 10001 egress && adduser -D -u 10001 -G egress egress && mkdir /data && chown egress:egress /data
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && addgroup -g 10001 egress && adduser -D -u 10001 -G egress egress && mkdir -m 0700 /data && chown egress:egress /data
 COPY --from=build /ts-egress /usr/local/bin/ts-egress
 USER 10001:10001
 VOLUME ["/data"]
-EXPOSE 8080 80 443
+# Keep the setup console out of automatic port publication (docker run -P).
+EXPOSE 80 443
 ENTRYPOINT ["ts-egress"]
 CMD ["-state-dir", "/data", "-setup", "0.0.0.0:8080"]
