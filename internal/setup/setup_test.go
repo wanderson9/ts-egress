@@ -253,11 +253,10 @@ func TestPasswordChangePersistsAndRevokesSession(t *testing.T) {
 	}
 	login := request(s, "POST", "/api/setup/login", `{"password":"initial administrator password"}`, nil)
 	cookie := login.Result().Cookies()[0]
-	before := store.Revision()
 	if err := store.Seal(); err != nil {
 		t.Fatal(err)
 	}
-	before = store.Revision()
+	before := store.Revision()
 	identity := func(context.Context, string) (string, error) { return "admin@example.com", nil }
 	private := testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
 	denied := httptest.NewRequest("POST", "https://egress.tail.ts.net/api/setup/password", strings.NewReader(`{"current":"initial administrator password","next":"replacement administrator password"}`))

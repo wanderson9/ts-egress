@@ -69,6 +69,7 @@ docker exec "$name" grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 test "$(docker exec "$name" stat -c %a /data)" = 700
 test "$(docker exec "$name" stat -c %a /data/setup-token)" = 600
 expect_http 403 /api/setup/session -H 'Host: setup.example.test'
+expect_http 403 /api/setup/session -H 'Sec-Fetch-Site: cross-site'
 expect_http 401 /api/setup/status
 printf '%s' '{"password":"smoke-test-password"}' | post_setup 403 claim
 old=$(docker exec "$name" cat /data/setup-token)
@@ -88,6 +89,7 @@ unset token old
 docker exec "$name" test ! -e /data/setup-token
 test "$(docker exec "$name" stat -c %a /data/settings.json)" = 600
 expect_http 200 /api/setup/status --cookie "$cookie"
+expect_http 403 /api/setup/status --cookie "$cookie" -H 'Origin: https://other.example.test'
 expect_http 403 /api/routes --cookie "$cookie"
 public_port=$(docker port "$name" 80/tcp | sed 's/.*://')
 test "$(curl --max-time 10 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:$public_port/api/routes")" = 404

@@ -116,7 +116,6 @@ func adminTestRequest(h http.Handler, method, path string, body []byte, headers 
 	for k, v := range headers {
 		r.Header.Set(k, v)
 	}
-	r = r.WithContext(context.WithValue(r.Context(), adminAccessKey{}, adminAccess{actor: "admin"}))
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w

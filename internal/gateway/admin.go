@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,23 +13,18 @@ import (
 )
 
 type Identity func(context.Context, string) (string, error)
-type adminAccess struct{ actor string }
 type adminAccessKey struct{}
 
 // AdminIdentity is set only by the verified tailnet authorization wrapper.
 func AdminIdentity(ctx context.Context) string {
-	a, _ := ctx.Value(adminAccessKey{}).(adminAccess)
-	return a.actor
+	actor, _ := ctx.Value(adminAccessKey{}).(string)
+	return actor
 }
 
 func (g *Gateway) Admin(path, host string, identify Identity) http.Handler {
-	return g.AdminOrigin(path, host, "https://"+host, identify)
+	return g.AdminWithSetup(path, host, "https://"+host, identify, nil)
 }
 
-// AdminOrigin also supports the authenticated loopback recovery console.
-func (g *Gateway) AdminOrigin(path, host, origin string, identify Identity) http.Handler {
-	return g.AdminWithSetup(path, host, origin, identify, nil)
-}
 func (g *Gateway) AdminWithSetup(path, host, origin string, identify Identity, settings http.Handler) http.Handler {
 	return g.AdminWithHost(path, func() (string, string) { return host, origin }, identify, settings)
 }
@@ -38,53 +32,22 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/version", ui.VersionInfo)
 	mux.HandleFunc("GET /settings", func(w http.ResponseWriter, r *http.Request) { ui.Serve(w, r, "settings") })
-	configurationAdmin := func(r *http.Request) bool {
-		access, ok := r.Context().Value(adminAccessKey{}).(adminAccess)
-		return ok && access.actor != ""
-	}
 	if settings != nil {
-		wrapped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/api/setup/settings" {
-				if !configurationAdmin(r) {
-					http.Error(w, "local administrator credentials required", http.StatusForbidden)
-					return
-				}
-			} else if !privateIdentityRequest(r) && r.URL.Path != "/api/setup/password" {
-				http.Error(w, "not authorized", http.StatusForbidden)
-				return
-			}
-			settings.ServeHTTP(w, r)
-		})
-		mux.Handle("GET /api/setup/", wrapped)
-		mux.Handle("POST /api/setup/", wrapped)
-		mux.Handle("OPTIONS /api/setup/", wrapped)
-		mux.Handle("PATCH /api/setup/", wrapped)
-		mux.Handle("PUT /api/setup/", wrapped)
-		mux.Handle("GET /setup", wrapped)
-		mux.Handle("POST /api/setup/password", wrapped)
-	}
-	validMutation := func(r *http.Request) bool {
-		origin, _ := r.Context().Value(adminOriginKey{}).(string)
-		if origin == "" || r.Header.Get("Origin") != origin || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("X-TS-Egress") != "1" {
-			return false
-		}
-		access, ok := r.Context().Value(adminAccessKey{}).(adminAccess)
-		return ok && access.actor != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Origin")), []byte(origin)) == 1
+		mux.Handle("GET /api/setup/", settings)
+		mux.Handle("POST /api/setup/", settings)
+		mux.Handle("PUT /api/setup/", settings)
+		mux.Handle("GET /setup", settings)
 	}
 	mux.HandleFunc("GET /api/blocks", func(w http.ResponseWriter, r *http.Request) {
 		if g.Blocks == nil {
-			http.Error(w, "IP blocking unavailable", 503)
+			http.Error(w, "IP blocking unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]any{"ips": g.Blocks.List()})
 	})
 	mux.HandleFunc("PUT /api/blocks", func(w http.ResponseWriter, r *http.Request) {
-		if !validMutation(r) {
-			http.Error(w, "invalid request origin", 403)
-			return
-		}
 		if g.Blocks == nil {
-			http.Error(w, "IP blocking unavailable", 503)
+			http.Error(w, "IP blocking unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1024)
@@ -95,7 +58,7 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if dec.Decode(&body) != nil || body.Blocked == nil || dec.Decode(new(any)) != io.EOF {
-			http.Error(w, "invalid JSON", 400)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		if err := g.Blocks.Set(body.IP, *body.Blocked); err != nil {
@@ -126,10 +89,6 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		json.NewEncoder(w).Encode(map[string]any{"routes": routes, "revision": revision, "requests": g.Requests.Load(), "failures": g.Failures.Load(), "sites": g.Activity.Summaries(), "health": health, "connection": connection})
 	})
 	mux.HandleFunc("POST /api/certificate/retry", func(w http.ResponseWriter, r *http.Request) {
-		if !validMutation(r) {
-			http.Error(w, "invalid request origin", 403)
-			return
-		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		var body struct {
 			Domain string `json:"domain"`
@@ -137,33 +96,26 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF {
-			http.Error(w, "invalid JSON", 400)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		if g.Allows(r.Context(), body.Domain) != nil {
-			http.Error(w, "service must be enabled", 400)
+			http.Error(w, "service must be enabled", http.StatusBadRequest)
 			return
 		}
 		if g.Health == nil || g.RetryCertificate == nil {
-			http.Error(w, "certificate retry unavailable", 503)
+			http.Error(w, "certificate retry unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		if !g.Health.RetryContext(g.RetryContext, body.Domain, g.RetryCertificate) {
-			http.Error(w, "retry unavailable; wait one minute after the previous attempt", 409)
+			http.Error(w, "retry unavailable; wait one minute after the previous attempt", http.StatusConflict)
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("GET /api/activity", func(w http.ResponseWriter, r *http.Request) {
 		domain := r.URL.Query().Get("domain")
-		found := false
-		for _, route := range g.Routes() {
-			if route.Domain == domain {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !hasDomain(g.Routes(), domain) {
 			http.NotFound(w, r)
 			return
 		}
@@ -176,10 +128,6 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		json.NewEncoder(w).Encode(map[string]any{"activity": activity, "countries": countries, "blockedIPs": blocked, "blockedRanges": ranges, "blockingAvailable": g.Blocks != nil})
 	})
 	mux.HandleFunc("GET /api/geolocation", func(w http.ResponseWriter, r *http.Request) {
-		if !privateIdentityRequest(r) {
-			http.Error(w, "tailnet identity required", http.StatusForbidden)
-			return
-		}
 		if g.Geo == nil {
 			http.Error(w, "geolocation unavailable", http.StatusServiceUnavailable)
 			return
@@ -188,14 +136,6 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		_ = json.NewEncoder(w).Encode(map[string]bool{"enabled": g.Geo.Enabled()})
 	})
 	mux.HandleFunc("PUT /api/geolocation", func(w http.ResponseWriter, r *http.Request) {
-		if !privateIdentityRequest(r) {
-			http.Error(w, "tailnet identity required", http.StatusForbidden)
-			return
-		}
-		if !validMutation(r) {
-			http.Error(w, "invalid request origin or content type", http.StatusForbidden)
-			return
-		}
 		if g.Geo == nil {
 			http.Error(w, "geolocation unavailable", http.StatusServiceUnavailable)
 			return
@@ -217,20 +157,16 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("PUT /api/routes", func(w http.ResponseWriter, r *http.Request) {
-		if !validMutation(r) {
-			http.Error(w, "invalid request origin or content type", 403)
-			return
-		}
 		r.Body = http.MaxBytesReader(w, r.Body, 256*1024)
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
 		var routes []Route
 		if err := dec.Decode(&routes); err != nil || routes == nil {
-			http.Error(w, "invalid route JSON", 400)
+			http.Error(w, "invalid route JSON", http.StatusBadRequest)
 			return
 		}
 		if err := dec.Decode(new(any)); err != io.EOF {
-			http.Error(w, "unexpected trailing data", 400)
+			http.Error(w, "unexpected trailing data", http.StatusBadRequest)
 			return
 		}
 		for i := range routes {
@@ -238,12 +174,12 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 				continue
 			}
 			if strings.HasPrefix(routes[i].BasicAuthPassword, "bcrypt:") {
-				http.Error(w, "password verifier is not accepted from clients", 400)
+				http.Error(w, "password verifier is not accepted from clients", http.StatusBadRequest)
 				return
 			}
 			// Blank keeps the stored verifier and is checked after the merge below.
 			if password := routes[i].BasicAuthPassword; password != "" && len(password) < MinBasicAuthPassword {
-				http.Error(w, "basic authentication password must be at least "+strconv.Itoa(MinBasicAuthPassword)+" bytes", 400)
+				http.Error(w, "basic authentication password must be at least "+strconv.Itoa(MinBasicAuthPassword)+" bytes", http.StatusBadRequest)
 				return
 			}
 		}
@@ -272,7 +208,7 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		}
 		for i := range routes {
 			if g.DialPeer != nil && routes[i].Enabled && routes[i].PeerID == "" && legacy[routes[i].Domain] != routes[i].Upstream {
-				http.Error(w, "edit "+routes[i].Domain+" and select its Tailscale device before enabling it", 400)
+				http.Error(w, "edit "+routes[i].Domain+" and select its Tailscale device before enabling it", http.StatusBadRequest)
 				return
 			}
 			if routes[i].BasicAuthUser != "" && routes[i].BasicAuthPassword == "" {
@@ -296,26 +232,26 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 				}
 			}
 			if !authPreserved {
-				http.Error(w, "confirm removal of site authentication", 409)
+				http.Error(w, "confirm removal of site authentication", http.StatusConflict)
 				return
 			}
 		}
 		if err := Validate(routes); err != nil {
-			http.Error(w, err.Error(), 400)
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		storedRoutes, err := PersistedRoutes(routes)
 		if err != nil {
-			http.Error(w, "could not secure route credentials", 500)
+			http.Error(w, "could not secure route credentials", http.StatusInternalServerError)
 			return
 		}
 		if err := Save(path, storedRoutes); err != nil {
 			slog.Error("save routes", "error", err)
-			http.Error(w, "could not persist routes", 500)
+			http.Error(w, "could not persist routes", http.StatusInternalServerError)
 			return
 		}
 		g.replace(storedRoutes)
-		slog.Info("routes updated", "actor", r.Context().Value(actorKey{}), "count", len(routes))
+		slog.Info("routes updated", "actor", AdminIdentity(r.Context()), "count", len(routes))
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -332,31 +268,25 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		}
 		ui.SetSecurityPolicy(w)
 		if host == "" || r.Host != host {
-			http.Error(w, "invalid host", 403)
+			http.Error(w, "invalid host", http.StatusForbidden)
 			return
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if !ui.ValidConsoleRequest(r, origin) {
+			http.Error(w, "invalid request origin or content type", http.StatusForbidden)
+			return
+		}
 		who, err := identify(r.Context(), r.RemoteAddr)
 		if err != nil || who == "" {
-			http.Error(w, "not authorized", 403)
+			http.Error(w, "not authorized", http.StatusForbidden)
 			return
 		}
-		access := adminAccess{actor: who}
-		ctx := context.WithValue(context.WithValue(context.WithValue(r.Context(), actorKey{}, who), adminAccessKey{}, access), adminOriginKey{}, origin)
-		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && r.Header.Get("Origin") != origin {
-			http.Error(w, "invalid request origin", http.StatusForbidden)
-			return
-		}
+		ctx := context.WithValue(r.Context(), adminAccessKey{}, who)
 		mux.ServeHTTP(w, r.WithContext(ctx))
 	})
-}
-
-func privateIdentityRequest(r *http.Request) bool {
-	a, ok := r.Context().Value(adminAccessKey{}).(adminAccess)
-	return ok && a.actor != ""
 }
 
 func hasDomain(routes []Route, domain string) bool {
@@ -367,6 +297,3 @@ func hasDomain(routes []Route, domain string) bool {
 	}
 	return false
 }
-
-type actorKey struct{}
-type adminOriginKey struct{}

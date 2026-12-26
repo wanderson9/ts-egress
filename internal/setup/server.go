@@ -121,18 +121,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Docker DNAT changes RemoteAddr; the host port must be published on loopback.
 	// Reject non-loopback Host headers as a second layer, including DNS rebinding.
 	if !private && !localHost(r.Host) {
-		http.Error(w, "use localhost or an SSH tunnel for the setup console", 403)
+		http.Error(w, "use localhost or an SSH tunnel for the setup console", http.StatusForbidden)
 		return
 	}
 	origin := "http://" + r.Host
 	if private {
 		origin = "https://" + r.Host
 	}
-	if r.Method != "GET" && r.Method != "HEAD" {
-		if r.Header.Get("Origin") != origin || r.Header.Get("X-TS-Egress") != "1" || r.Header.Get("Content-Type") != "application/json" {
-			http.Error(w, "invalid request origin", 403)
-			return
-		}
+	if !ui.ValidConsoleRequest(r, origin) {
+		http.Error(w, "invalid request origin or content type", http.StatusForbidden)
+		return
 	}
 	if r.Method == "GET" && r.URL.Path == "/api/setup/session" {
 		w.Header().Set("Content-Type", "application/json")
@@ -148,13 +146,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == "POST" && (r.URL.Path == "/api/setup/claim" || r.URL.Path == "/api/setup/login") {
 		if private {
-			http.Error(w, "use Tailscale identity", 403)
+			http.Error(w, "use Tailscale identity", http.StatusForbidden)
 			return
 		}
 		s.mu.Lock()
 		if time.Now().Before(s.nextLogin) {
 			s.mu.Unlock()
-			http.Error(w, "try again shortly", 429)
+			http.Error(w, "try again shortly", http.StatusTooManyRequests)
 			return
 		}
 		s.nextLogin = time.Now().Add(time.Second)
@@ -164,18 +162,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			SetupToken string `json:"setupToken"`
 		}
 		if decode(w, r, &body) != nil {
-			http.Error(w, "invalid JSON", 400)
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 		s.credentialsMu.Lock()
 		defer s.credentialsMu.Unlock()
 		if r.URL.Path == "/api/setup/claim" {
 			if s.store.Get().PasswordHash == "" && subtle.ConstantTimeCompare([]byte(body.SetupToken), []byte(s.setupToken)) != 1 {
-				http.Error(w, "invalid setup token; read setup-token in the state directory", 403)
+				http.Error(w, "invalid setup token; read setup-token in the state directory", http.StatusForbidden)
 				return
 			}
 			if err := s.store.Claim(body.Password); err != nil {
-				http.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			if err := s.removeToken(); err != nil {
@@ -183,17 +181,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			if len(body.Password) > 72 || bcrypt.CompareHashAndPassword([]byte(s.store.Get().PasswordHash), []byte(body.Password)) != nil {
-				http.Error(w, "invalid password", 403)
+				http.Error(w, "invalid password", http.StatusForbidden)
 				return
 			}
 		}
 		s.issue(w)
-		w.WriteHeader(204)
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/dashboard") {
 		if !private && !s.authenticated(r) {
-			http.Error(w, "sign in required", 401)
+			http.Error(w, "sign in required", http.StatusUnauthorized)
 			return
 		}
 		switch {
@@ -201,12 +199,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ui.VersionInfo(w, r)
 		case r.Method == "POST" && r.URL.Path == "/api/setup/tailscale/logout":
 			if !private {
-				http.Error(w, "use the tailnet dashboard", 403)
+				http.Error(w, "use the tailnet dashboard", http.StatusForbidden)
 				return
 			}
 			runtime, ok := s.runtime.(interface{ Logout(context.Context) error })
 			if !ok {
-				http.Error(w, "logout unavailable", 503)
+				http.Error(w, "logout unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			// Accepted, not completed: logout may tear down this response's
@@ -226,23 +224,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if !s.store.Get().Connect {
-				http.Error(w, "save connection settings first", 400)
+				http.Error(w, "save connection settings first", http.StatusBadRequest)
 				return
 			}
 			s.runtime.Connect()
 			w.WriteHeader(http.StatusAccepted)
 		case r.Method == "POST" && r.URL.Path == "/api/setup/reauthenticate":
 			if private || !s.store.Get().Connect {
-				http.Error(w, "use the configured local console", 403)
+				http.Error(w, "use the configured local console", http.StatusForbidden)
 				return
 			}
 			runtime, ok := s.runtime.(interface{ Reauthenticate(context.Context) error })
 			if !ok {
-				http.Error(w, "reauthentication unavailable", 503)
+				http.Error(w, "reauthentication unavailable", http.StatusServiceUnavailable)
 				return
 			}
 			if err := runtime.Reauthenticate(r.Context()); err != nil {
-				http.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			// Return the authorization URL so the console can open it directly.
@@ -259,14 +257,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]string{"authURL": authURL})
 		case r.Method == "POST" && r.URL.Path == "/api/setup/logout":
 			if private {
-				http.Error(w, "use the local console", 403)
+				http.Error(w, "use the local console", http.StatusForbidden)
 				return
 			}
 			s.mu.Lock()
 			s.sessions = map[string]session{}
 			s.mu.Unlock()
 			http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == "GET" && r.URL.Path == "/api/setup/status":
 			w.Header().Set("Content-Type", "application/json")
 			settings, revision := s.store.Snapshot()
@@ -301,13 +299,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Next    string `json:"next"`
 			}
 			if decode(w, r, &body) != nil {
-				http.Error(w, "invalid JSON", 400)
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
 			s.credentialsMu.Lock()
 			defer s.credentialsMu.Unlock()
 			if err := s.store.ChangePassword(body.Current, body.Next); err != nil {
-				http.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			s.mu.Lock()
@@ -320,12 +318,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case r.Method == "PUT" && r.URL.Path == "/api/setup/settings":
 			var v Settings
 			if decode(w, r, &v) != nil {
-				http.Error(w, "invalid settings JSON", 400)
+				http.Error(w, "invalid settings JSON", http.StatusBadRequest)
 				return
 			}
 			current, observed := s.store.Snapshot()
 			if !private && current.TailnetOnly {
-				http.Error(w, "use the tailnet dashboard", 403)
+				http.Error(w, "use the tailnet dashboard", http.StatusForbidden)
 				return
 			}
 			needsConfirm := private && requiresAdminConfirmation(current.Admins, v.Admins, gateway.AdminIdentity(r.Context()))
@@ -348,13 +346,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, err.Error(), http.StatusConflict)
 					return
 				}
-				http.Error(w, err.Error(), 400)
+				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
 			if v.Connect {
 				s.runtime.Connect()
 			}
-			w.WriteHeader(204)
+			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/dashboard" || r.URL.Path == "/api/routes" || r.URL.Path == "/api/status" || r.URL.Path == "/api/activity" || r.URL.Path == "/api/certificate/retry":
 			http.Error(w, "use the tailnet dashboard", http.StatusForbidden)
 		default:

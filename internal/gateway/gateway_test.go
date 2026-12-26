@@ -80,21 +80,21 @@ func TestProxy(t *testing.T) {
 
 func TestProxyPreservesPublicHostForRedirects(t *testing.T) {
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Forwarded-Host") != "contour.egress.wa9.us" || r.Header.Get("X-Forwarded-Proto") != "https" {
+		if r.Header.Get("X-Forwarded-Host") != "app.gateway.example.com" || r.Header.Get("X-Forwarded-Proto") != "https" {
 			t.Errorf("incorrect forwarded origin: %v", r.Header)
 		}
 		http.Redirect(w, r, "https://"+r.Host+"/login", http.StatusFound)
 	}))
 	defer up.Close()
 	g := New((&net.Dialer{}).DialContext)
-	g.Replace([]Route{{Domain: "contour.egress.wa9.us", Upstream: up.URL, Enabled: true}})
-	r := httptest.NewRequest("GET", "https://contour.egress.wa9.us/", nil)
-	r.TLS = &tls.ConnectionState{ServerName: "contour.egress.wa9.us"}
+	g.Replace([]Route{{Domain: "app.gateway.example.com", Upstream: up.URL, Enabled: true}})
+	r := httptest.NewRequest("GET", "https://app.gateway.example.com/", nil)
+	r.TLS = &tls.ConnectionState{ServerName: "app.gateway.example.com"}
 	r.Header.Set("X-Forwarded-Host", "spoofed.example")
 	r.Header.Set("X-Forwarded-Proto", "http")
 	w := httptest.NewRecorder()
 	g.ServeHTTP(w, r)
-	if w.Code != http.StatusFound || w.Header().Get("Location") != "https://contour.egress.wa9.us/login" {
+	if w.Code != http.StatusFound || w.Header().Get("Location") != "https://app.gateway.example.com/login" {
 		t.Fatalf("incorrect redirect: %d %s", w.Code, w.Header().Get("Location"))
 	}
 }
