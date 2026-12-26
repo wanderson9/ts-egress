@@ -313,7 +313,7 @@ func (s *Store) BindTailnet(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if id == "" {
-		return errors.New("Tailscale did not supply a stable tailnet ID")
+		return errors.New("missing stable tailnet ID from Tailscale")
 	}
 	if s.value.TailnetID == id {
 		return nil
@@ -344,7 +344,7 @@ func (s *Store) AuthorizeAdmin(login string, id int64) error {
 	}
 	if existing, ok := v.adminIDs[login]; ok {
 		if existing != id {
-			return errors.New("Tailscale administrator identity changed")
+			return errors.New("the Tailscale administrator identity changed")
 		}
 		return nil
 	}

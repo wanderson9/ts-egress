@@ -62,7 +62,7 @@ func (rt *runtime) identifyAdmin(ctx context.Context, lc *local.Client, addr str
 	defer cancel()
 	src, err := netip.ParseAddrPort(addr)
 	if err != nil || !peerIP(src.Addr()) {
-		return "", errors.New("Tailscale peer required")
+		return "", errors.New("expected a Tailscale peer")
 	}
 	who, err := lc.WhoIs(ctx, addr)
 	if err != nil || who == nil || who.Node == nil {
@@ -166,5 +166,5 @@ func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id st
 		return c, nil
 	}
 	conn.Close()
-	return nil, errors.New("Tailscale device changed during connection")
+	return nil, errors.New("the Tailscale device changed during connection")
 }

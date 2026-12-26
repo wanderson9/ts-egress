@@ -259,7 +259,7 @@ func (rt *runtime) Reauthenticate(ctx context.Context) error {
 		return err
 	}
 	if st.BackendState != "NeedsLogin" && st.AuthURL == "" {
-		return errors.New("Tailscale does not require authentication")
+		return errors.New("no Tailscale sign-in required")
 	}
 	return lc.StartLoginInteractive(ctx)
 }

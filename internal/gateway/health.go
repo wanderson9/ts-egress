@@ -222,9 +222,6 @@ func (h *Health) Reconcile(routes []Route) {
 	h.peerIDs = ids
 	h.enabled = enabled
 }
-func (h *Health) Retry(domain string, request func(context.Context, string) (*tls.Certificate, error)) bool {
-	return h.RetryContext(context.Background(), domain, request)
-}
 func (h *Health) RetryContext(ctx context.Context, domain string, request func(context.Context, string) (*tls.Certificate, error)) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -370,16 +367,6 @@ func (h *Health) certificate(domain string, cert *tls.Certificate, err error) {
 		h.usableCache[domain] = v.Expires
 		// A successful in-memory handshake says nothing about persistence.
 		// Only a disk read can advance the cache refresh timestamp.
-	}
-}
-func (h *Health) ClearAttempt(domain string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	v := h.certificates[domain]
-	if v.Attempt == "Issuing" {
-		v.Attempt = ""
-		v.Detail = ""
-		h.certificates[domain] = v
 	}
 }
 func certificateState(cert *x509.Certificate, domain string) CertificateHealth {

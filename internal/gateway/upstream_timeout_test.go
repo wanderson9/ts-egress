@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -56,7 +55,7 @@ func TestUpstreamIdleBodyReleasesAdmissionSlot(t *testing.T) {
 		t.Fatal("stalled response held admission slot")
 	}
 	if len(gate.slots) != 0 {
-		t.Fatal(fmt.Sprintf("admission slots still occupied: %d", len(gate.slots)))
+		t.Fatalf("admission slots still occupied: %d", len(gate.slots))
 	}
 }
 
@@ -147,5 +146,3 @@ func TestHTTP2ResponseIdleTimeoutIsPerStreamAndProgressHasNoLifetimeCap(t *testi
 		t.Fatal("stalled HTTP/2 stream unexpectedly completed without timeout")
 	}
 }
-
-func isTimeout(err error) bool { e, ok := err.(interface{ Timeout() bool }); return ok && e.Timeout() }

@@ -70,12 +70,6 @@ type Gateway struct {
 	auth                *authGuard
 }
 
-func (g *Gateway) EnableGeo(enabled bool) {
-	if g.Geo != nil {
-		g.Geo.SetEnabled(enabled)
-	}
-}
-
 type Admission struct {
 	slots   chan struct{}
 	mu      sync.Mutex
@@ -135,15 +129,22 @@ func (a *Admission) Middleware(next http.Handler) http.Handler {
 
 func (g *Gateway) Revision() uint64 { return g.live.Load().revision }
 
+const proxyBufferSize = 32 * 1024
+
+// Store array pointers so returning a slice to sync.Pool needs no extra allocation.
 type pool struct{ sync.Pool }
 
 func (p *pool) Get() []byte {
 	if b := p.Pool.Get(); b != nil {
-		return b.([]byte)
+		return b.(*[proxyBufferSize]byte)[:]
 	}
-	return make([]byte, 32*1024)
+	return make([]byte, proxyBufferSize)
 }
-func (p *pool) Put(b []byte) { p.Pool.Put(b) }
+func (p *pool) Put(b []byte) {
+	if cap(b) == proxyBufferSize {
+		p.Pool.Put((*[proxyBufferSize]byte)(b[:proxyBufferSize]))
+	}
+}
 
 func New(dial func(context.Context, string, string) (net.Conn, error)) *Gateway {
 	transport := func(forceHTTP2 bool) *http.Transport {
