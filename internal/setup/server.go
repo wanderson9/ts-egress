@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -65,7 +66,7 @@ func New(store *Store, runtime Runtime, g *gateway.Gateway, routesPath string) *
 	return &Server{store: store, runtime: runtime, gateway: g, routesPath: routesPath, sessions: map[string]session{}, setupToken: token()}
 }
 
-// SetupToken proves that whoever claims an unclaimed gateway can read its logs,
+// SetupToken proves that whoever claims an unclaimed gateway can read its private state,
 // not merely reach the setup listener. It is regenerated at every start.
 func (s *Server) SetupToken() string { return s.setupToken }
 func (s *Server) authenticated(r *http.Request) bool {
@@ -172,12 +173,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer s.credentialsMu.Unlock()
 		if r.URL.Path == "/api/setup/claim" {
 			if s.store.Get().PasswordHash == "" && subtle.ConstantTimeCompare([]byte(body.SetupToken), []byte(s.setupToken)) != 1 {
-				http.Error(w, "invalid setup token; find it in the gateway logs", 403)
+				http.Error(w, "invalid setup token; read setup-token in the state directory", 403)
 				return
 			}
 			if err := s.store.Claim(body.Password); err != nil {
 				http.Error(w, err.Error(), 400)
 				return
+			}
+			if err := s.removeToken(); err != nil {
+				slog.Warn("remove consumed setup token", "error", err)
 			}
 		} else {
 			if len(body.Password) > 72 || bcrypt.CompareHashAndPassword([]byte(s.store.Get().PasswordHash), []byte(body.Password)) != nil {

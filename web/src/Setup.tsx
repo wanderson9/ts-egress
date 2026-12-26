@@ -339,7 +339,7 @@ export function Setup() {
             {!session.claimed && (
               <Field
                 label="Setup token"
-                description="Printed in the gateway logs at startup. For Docker Compose, run: docker compose logs ts-egress"
+                description="Read setup-token in the state directory. For Docker, run docker compose exec ts-egress cat /data/setup-token"
                 autoComplete="off"
                 isRequired
                 value={setupToken}

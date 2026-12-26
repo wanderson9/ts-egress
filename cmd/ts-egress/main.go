@@ -485,11 +485,19 @@ func run() error {
 	httpAddr := flag.String("http", ":80", "public HTTP/ACME address")
 	httpsAddr := flag.String("https", ":443", "public HTTPS address")
 	flag.Parse()
+	lock, err := setup.LockState(*state)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	store, err := setup.Open(*state)
 	if err != nil {
 		return err
 	}
 	if *recoverMode {
+		if store.Get().PasswordHash == "" {
+			return errors.New("cannot recover an unclaimed gateway; use first-run setup")
+		}
 		var admins []string
 		if flag.Lookup("recover-admins").Value.String() != "" {
 			admins = strings.Split(*recoveryAdmins, ",")
@@ -550,8 +558,11 @@ func run() error {
 		}
 	}()
 	rt.setup = setup.New(store, rt, g, routesPath)
+	if err := rt.setup.PrepareToken(); err != nil {
+		return fmt.Errorf("prepare first-run token: %w", err)
+	}
 	if store.Get().PasswordHash == "" {
-		slog.Info("first-run setup token; enter it in the setup console to create the administrator", "token", rt.setup.SetupToken())
+		slog.Info("read the one-time setup token on the gateway host", "file", filepath.Join(*state, "setup-token"))
 	}
 	local := server(rt.setup)
 	local.ReadTimeout = 15 * time.Second

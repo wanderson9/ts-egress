@@ -59,11 +59,11 @@ docker compose up -d
 | `443:443/tcp` | Public HTTPS services |
 | `/data` | Persistent settings, routes, Tailscale identity, certificates, and IP blocks |
 
-Keep `/data` persistent and backed up. The container runs as UID/GID `10001:10001`; bind-mounted storage must be writable by that user. Run exactly one instance against a state directory/volume: state is not coordinated between writers, so do not share it between replicas. Stop the service before taking a consistent backup; restore the complete state directory (including Tailscale identity and certificate data) while stopped, then restart. Treat backups as secrets.
+Keep `/data` persistent and backed up. The container runs as UID/GID `10001:10001`; bind-mounted storage must be writable by that user. Run exactly one instance against a state directory/volume: source builds take an exclusive directory lock. Use a dedicated local volume that supports file locking, without symlinks or hard links. Stop the service before taking a consistent backup; restore the complete state directory (including Tailscale identity and certificate data) while stopped, then restart. Treat backups as secrets.
 
 ## Application setup
 
-1. Find the one-time setup token in the logs (`docker compose logs ts-egress`). A new token is generated at each start until the gateway is claimed.
+1. For a source build, read the one-time setup token with `docker compose exec ts-egress cat /data/setup-token` (native default `./data/setup-token`). The token changes on each unclaimed start and is removed after setup. **Released v0.2.3** prints its token in `docker compose logs ts-egress` instead.
 2. Open **http://localhost:8080**, enter the token, and create an administrator password.
 3. Set the gateway name and certificate contact email.
 4. Connect to Tailscale using the authorization link. The account that authorizes the gateway becomes its administrator; add others in Settings. Enable MagicDNS and HTTPS certificates in your tailnet's DNS settings.
@@ -80,7 +80,7 @@ After enrollment, administration is available at the gateway's private Tailscale
 
 The ACME email is used for initial account registration and is locked once connection setup begins. It does not update an existing Let's Encrypt account contact; update existing account contacts with the certificate authority rather than deleting certificate or account state.
 
-> **Keep port 8080 bound to host loopback** exactly as shown. The container listens on all interfaces internally, so publishing `8080:8080`, using host networking, or allowing untrusted containers on the same network can expose first-run setup and administrator recovery. Do not proxy this listener through a public reverse proxy. The setup token stops someone who reaches an unclaimed listener from claiming it without log access, but a published listener still exposes administrator sign-in to password guessing. Use the SSH tunnel above for remote administration.
+> **Keep port 8080 bound to host loopback** exactly as shown. The container listens on all interfaces internally, so publishing `8080:8080`, using host networking, or allowing untrusted containers on the same network can expose first-run setup and administrator recovery. Do not proxy this listener through a public reverse proxy. The setup token stops someone who reaches an unclaimed listener from claiming it without access to the token, but a published listener still exposes administrator sign-in to password guessing. Use the SSH tunnel above for remote administration.
 
 ### Tailnet access policy
 
@@ -97,7 +97,7 @@ Use a dedicated tag for the gateway and grant it only the backend ports it must 
 
 Enroll the gateway as `tag:ts-egress`; make backend devices `tag:app-backend` (or use explicit device selectors supported by your policy). Add only the required protocol/ports, and separately allow intended human administrators to reach the gateway's dashboard. The gateway uses its own Tailscale identity for backend connections—not the public visitor's identity or permissions. A visitor can reach any enabled public route, so use app-level authentication for private content.
 
-Define ownership for your backend tags as well, and remove any existing broad allow-all rule that would override this restriction. A tagged gateway has no owning account, so set administrator login names during setup. An untagged gateway with no administrators adopts the account that authorized it. A tagged gateway with an empty allowlist admits nobody unless open access is explicitly enabled. Open access admits every untagged user that can reach the dashboard, including users of other tailnets if you share the gateway node with them.
+Define ownership for your backend tags as well, and remove any existing broad allow-all rule that would override this restriction. A tagged gateway has no owning account, so set administrator login names during setup. An untagged gateway with no administrators adopts the account that authorized it. A tagged gateway with an empty allowlist admits nobody unless open access is explicitly enabled. Source builds restrict open access to untagged users on this tailnet and exclude shared devices from backend selection. In v0.2.3 open access also admits users from other tailnets who can reach a shared gateway. Keep an explicit allowlist and do not share this node.
 
 ### Upgrading to v0.2.2 or later
 

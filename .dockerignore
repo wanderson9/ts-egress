@@ -1,11 +1,17 @@
-.git
-.gitignore
-AGENTS.md
-AGENT.md
-CLAUDE.md
-.opencode
-bin
-data
-*.test
-web/node_modules
-internal/ui/dist
+# Only source inputs belong in the build context. State and backups may live
+# anywhere under the checkout when using a custom state directory.
+**
+!go.mod
+!go.sum
+!cmd/ts-egress/*.go
+!internal/gateway/*.go
+!internal/setup/*.go
+!internal/ui/*.go
+!web/index.html
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/vite.config.ts
+!web/src/*.ts
+!web/src/*.tsx
+!web/src/*.css

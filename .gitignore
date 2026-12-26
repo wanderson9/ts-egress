@@ -16,3 +16,20 @@ CLAUDE.md
 # OS cruft.
 .DS_Store
 
+
+# Local backups, enrollment and custom state directories.
+/backup/
+*.tgz
+*.tar.gz
+.env
+.env.*
+setup-token
+tailscaled.state*
+tailscaled.log*
+settings.json
+routes.json
+blocked-ips.json
+geo-quota.json
+certs/
+*.key
+*.pem
