@@ -174,3 +174,38 @@ func (b *Blocks) Set(value string, blocked bool) error {
 	}
 	return nil
 }
+
+// activityBlocks reports only the controls relevant to the displayed IPs.
+// A range may still block a client after its individual entry is removed.
+func (b *Blocks) activityBlocks(clients []ClientActivity) ([]string, map[string]string) {
+	exact, ranges := []string{}, map[string]string{}
+	if b == nil {
+		return exact, ranges
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, client := range clients {
+		ip, err := netip.ParseAddr(client.IP)
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		best := -1
+		for _, bits := range b.lengths {
+			if bits <= best {
+				continue
+			}
+			prefix, err := ip.Prefix(bits)
+			if err != nil || !b.entries[prefix] {
+				continue
+			}
+			if prefix.IsSingleIP() {
+				exact = append(exact, client.IP)
+				continue
+			}
+			best = bits
+			ranges[client.IP] = prefix.String()
+		}
+	}
+	return exact, ranges
+}

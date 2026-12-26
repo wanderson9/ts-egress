@@ -56,9 +56,9 @@ func NewGeo(dir string) *Geo {
 	return g
 }
 func (g *Geo) Close() {
+	g.mu.Lock()
 	g.cancel()
 	g.client.CloseIdleConnections()
-	g.mu.Lock()
 	g.enabled = false
 	g.pending = map[string]bool{}
 	for i := range g.cache {
@@ -69,8 +69,16 @@ func (g *Geo) Close() {
 func (g *Geo) SetEnabled(enabled bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.enabled == enabled {
+	if g.enabled == enabled && g.quota.Enabled == enabled {
 		return nil
+	}
+	// Stop disclosure immediately, even if the durable preference cannot
+	// be written. A new opt-in gets a separate cancellation context.
+	if !enabled {
+		g.enabled = false
+		g.cancel()
+		clear(g.pending)
+		clear(g.cache)
 	}
 	previous := g.quota.Enabled
 	g.quota.Enabled = enabled
@@ -79,6 +87,11 @@ func (g *Geo) SetEnabled(enabled bool) error {
 		g.healthy = false
 		return err
 	}
+	if enabled {
+		g.cancel()
+		g.ctx, g.cancel = context.WithCancel(context.Background())
+	}
+	g.healthy = true
 	g.enabled = enabled
 	return nil
 }
@@ -188,6 +201,9 @@ func (g *Geo) lookup(ctx context.Context, ip string) {
 	defer func() {
 		g.mu.Lock()
 		defer g.mu.Unlock()
+		if ctx.Err() != nil || !g.enabled {
+			return
+		}
 		delete(g.pending, ip)
 		if len(g.cache) >= 256 {
 			var oldest string
@@ -214,7 +230,7 @@ func (g *Geo) lookup(ctx context.Context, ip string) {
 	if resp.StatusCode == 429 {
 		delay := maxGeoRetryAfter
 		if seconds, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && seconds > 0 {
-			delay = time.Duration(seconds) * time.Second
+			delay = time.Duration(min(seconds, int(maxGeoRetryAfter/time.Second))) * time.Second
 		} else if date, err := http.ParseTime(resp.Header.Get("Retry-After")); err == nil && date.After(time.Now()) {
 			delay = time.Until(date)
 		}
@@ -222,6 +238,10 @@ func (g *Geo) lookup(ctx context.Context, ip string) {
 			delay = maxGeoRetryAfter
 		}
 		g.mu.Lock()
+		if ctx.Err() != nil {
+			g.mu.Unlock()
+			return
+		}
 		g.quota.BlockedUntil = time.Now().Add(delay)
 		if g.persist() != nil {
 			g.healthy = false

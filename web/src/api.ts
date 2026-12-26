@@ -25,6 +25,7 @@ export type Activity = {
   activity: Totals & { clients: Client[]; limited: boolean };
   countries: Record<string, { country: string; flag: string }>;
   blockedIPs?: string[];
+  blockedRanges?: Record<string, string>;
   blockingAvailable?: boolean;
 };
 export type Settings = {

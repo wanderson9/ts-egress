@@ -1076,8 +1076,8 @@ describe('React Aria interfaces', () => {
     });
     expect(fetchMock.mock.calls.filter((c) => c[0].startsWith('/api/activity'))).toHaveLength(0);
     await user.click(expand);
-    await screen.findByText('🇺🇸 United States');
-    expect(screen.getByText('8.8.8.8')).toBeTruthy();
+    await screen.findByText('8.8.8.8');
+    expect(screen.queryByText('🇺🇸 United States')).toBeNull();
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/geolocation',
       expect.objectContaining({ method: 'GET' }),
@@ -1091,6 +1091,9 @@ describe('React Aria interfaces', () => {
         true,
       ),
     );
+    await screen.findByText('🇺🇸 United States');
+    await user.click(screen.getByLabelText('Look up public IP countries'));
+    expect(screen.queryByText('🇺🇸 United States')).toBeNull();
     await user.click(screen.getByRole('button', { name: '▾ app.example.com' }));
     expect(screen.queryByText('8.8.8.8')).toBeNull();
   });

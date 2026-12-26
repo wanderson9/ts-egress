@@ -90,15 +90,15 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		r.Body = http.MaxBytesReader(w, r.Body, 1024)
 		var body struct {
 			IP      string `json:"ip"`
-			Blocked bool   `json:"blocked"`
+			Blocked *bool  `json:"blocked"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF {
+		if dec.Decode(&body) != nil || body.Blocked == nil || dec.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid JSON", 400)
 			return
 		}
-		if err := g.Blocks.Set(body.IP, body.Blocked); err != nil {
+		if err := g.Blocks.Set(body.IP, *body.Blocked); err != nil {
 			if errors.Is(err, ErrInvalidBlock) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
@@ -172,11 +172,8 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		if g.Geo != nil && g.Geo.Enabled() && r.URL.Query().Get("geolocation") == "enabled" {
 			countries = g.Geo.Countries(activity.Clients)
 		}
-		blocked := []string{}
-		if g.Blocks != nil {
-			blocked = g.Blocks.List()
-		}
-		json.NewEncoder(w).Encode(map[string]any{"activity": activity, "countries": countries, "blockedIPs": blocked, "blockingAvailable": g.Blocks != nil})
+		blocked, ranges := g.Blocks.activityBlocks(activity.Clients)
+		json.NewEncoder(w).Encode(map[string]any{"activity": activity, "countries": countries, "blockedIPs": blocked, "blockedRanges": ranges, "blockingAvailable": g.Blocks != nil})
 	})
 	mux.HandleFunc("GET /api/geolocation", func(w http.ResponseWriter, r *http.Request) {
 		if !privateIdentityRequest(r) {
@@ -205,15 +202,15 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1024)
 		var body struct {
-			Enabled bool `json:"enabled"`
+			Enabled *bool `json:"enabled"`
 		}
 		dec := json.NewDecoder(r.Body)
 		dec.DisallowUnknownFields()
-		if dec.Decode(&body) != nil || dec.Decode(new(any)) != io.EOF {
+		if dec.Decode(&body) != nil || body.Enabled == nil || dec.Decode(new(any)) != io.EOF {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
-		if err := g.Geo.SetEnabled(body.Enabled); err != nil {
+		if err := g.Geo.SetEnabled(*body.Enabled); err != nil {
 			http.Error(w, "could not persist geolocation preference", http.StatusInternalServerError)
 			return
 		}

@@ -127,3 +127,20 @@ func TestClientRankingUsesCombinedTraffic(t *testing.T) {
 		t.Fatalf("clients not traffic ranked: %+v", s.Clients)
 	}
 }
+
+func TestActivityDistinguishesIndividualAndRangeBlocks(t *testing.T) {
+	b, err := OpenBlocks(filepath.Join(t.TempDir(), "blocks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"192.0.2.8", "192.0.2.0/24", "192.0.2.0/25", "203.0.113.33"} {
+		if err := b.Set(v, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clients := []ClientActivity{{IP: "192.0.2.8"}, {IP: "192.0.2.190"}, {IP: "Other / limited"}}
+	ips, ranges := b.activityBlocks(clients)
+	if len(ips) != 1 || ips[0] != "192.0.2.8" || len(ranges) != 2 || ranges[ips[0]] != "192.0.2.0/25" || ranges["192.0.2.190"] != "192.0.2.0/24" {
+		t.Fatal(ips, ranges)
+	}
+}

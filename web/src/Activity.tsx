@@ -137,7 +137,7 @@ export function ClientDetails({ domain }: { domain: string }) {
                       )}
                     </th>
                     <td>
-                      {data.countries[client.ip] ? (
+                      {geolocation && geoAllowed && data.countries[client.ip] ? (
                         <span title={data.countries[client.ip].country}>
                           {data.countries[client.ip].flag} {data.countries[client.ip].country}
                         </span>
@@ -150,32 +150,41 @@ export function ClientDetails({ domain }: { domain: string }) {
                     <td>{bytes(client.received)}</td>
                     <td>{bytes(client.sent)}</td>
                     <td>{client.errors.toLocaleString()}</td>
-                    <td>{new Date(client.lastSeen * 1000).toLocaleTimeString()}</td>
                     <td>
-                      {data.blockingAvailable && !client.ip.startsWith('Other /') && (
-                        <Confirm
-                          destructive={!data.blockedIPs?.includes(client.ip)}
-                          label={data.blockedIPs?.includes(client.ip) ? 'Unblock IP' : 'Block IP'}
-                          title={`${data.blockedIPs?.includes(client.ip) ? 'Unblock' : 'Block'} ${client.ip}?`}
-                          onConfirm={async () => {
-                            const blocked = !data.blockedIPs?.includes(client.ip);
-                            await api('/api/blocks', 'PUT', { ip: client.ip, blocked });
-                            setData((prev) =>
-                              prev
-                                ? {
-                                    ...prev,
-                                    blockedIPs: blocked
-                                      ? [...(prev.blockedIPs ?? []), client.ip]
-                                      : (prev.blockedIPs ?? []).filter((ip) => ip !== client.ip),
-                                  }
-                                : prev,
-                            );
-                          }}
-                        >
-                          This changes access to all public services for this IP. Shared IPs may
-                          represent multiple users. Existing streams may continue.
-                        </Confirm>
+                      {client.lastSeen
+                        ? new Date(client.lastSeen * 1000).toLocaleTimeString()
+                        : '—'}
+                    </td>
+                    <td>
+                      {data.blockedRanges?.[client.ip] && (
+                        <a href="/settings">Blocked by {data.blockedRanges[client.ip]}</a>
                       )}
+                      {data.blockingAvailable &&
+                        !data.blockedRanges?.[client.ip] &&
+                        !client.ip.startsWith('Other /') && (
+                          <Confirm
+                            destructive={!data.blockedIPs?.includes(client.ip)}
+                            label={data.blockedIPs?.includes(client.ip) ? 'Unblock IP' : 'Block IP'}
+                            title={`${data.blockedIPs?.includes(client.ip) ? 'Unblock' : 'Block'} ${client.ip}?`}
+                            onConfirm={async () => {
+                              const blocked = !data.blockedIPs?.includes(client.ip);
+                              await api('/api/blocks', 'PUT', { ip: client.ip, blocked });
+                              setData((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      blockedIPs: blocked
+                                        ? [...(prev.blockedIPs ?? []), client.ip]
+                                        : (prev.blockedIPs ?? []).filter((ip) => ip !== client.ip),
+                                    }
+                                  : prev,
+                              );
+                            }}
+                          >
+                            This changes access to all public services for this IP. Shared IPs may
+                            represent multiple users. Existing streams may continue.
+                          </Confirm>
+                        )}
                     </td>
                   </tr>
                 ))}
