@@ -7,11 +7,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestUpstreamIdleBodyReleasesAdmissionSlot(t *testing.T) {
+	gate := NewAdmission(1)
+	occupied := make(chan int, 1)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		occupied <- len(gate.slots)
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
@@ -24,13 +28,12 @@ func TestUpstreamIdleBodyReleasesAdmissionSlot(t *testing.T) {
 	g := New(dial)
 	g.upstreamBodyTimeout = 30 * time.Millisecond
 	g.replace([]Route{{Domain: "public.test", Upstream: backend.URL, Enabled: true}})
-	gate := NewAdmission(1)
 	server := httptest.NewServer(IdleTimeout(gate.Middleware(g)))
 	defer server.Close()
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	started := make(chan struct{})
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	finished := make(chan struct{})
 	go func() {
-		defer close(started)
+		defer close(finished)
 		req, _ := http.NewRequest(http.MethodGet, server.URL, nil)
 		req.Host = "public.test"
 		resp, err := client.Do(req)
@@ -39,18 +42,16 @@ func TestUpstreamIdleBodyReleasesAdmissionSlot(t *testing.T) {
 			_ = resp.Body.Close()
 		}
 	}()
-	// Wait until headers are flushed, then shorten the wrapped response timeout
-	// for this integration scenario by asserting another request can acquire
-	// the slot once the first upstream body is canceled.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && len(gate.slots) == 0 {
-		time.Sleep(time.Millisecond)
-	}
-	if len(gate.slots) == 0 {
-		t.Fatal("first request did not acquire admission slot")
+	select {
+	case n := <-occupied:
+		if n != 1 {
+			t.Fatalf("expected one occupied admission slot, got %d", n)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not reach backend")
 	}
 	select {
-	case <-started: // Public timeout elapsed and stalled response completed.
+	case <-finished:
 	case <-time.After(time.Second):
 		t.Fatal("stalled response held admission slot")
 	}
@@ -60,16 +61,24 @@ func TestUpstreamIdleBodyReleasesAdmissionSlot(t *testing.T) {
 }
 
 func TestUpstreamIdleBodyTimeoutAndProgress(t *testing.T) {
-	_, cancel2 := context.WithCancel(context.Background())
-	defer cancel2()
-	progress := &upstreamIdleBody{ReadCloser: io.NopCloser(io.LimitReader(&slowReader{}, 8)), timeout: 15 * time.Millisecond, cancel: cancel2}
-	for i := 0; i < 8; i++ {
+	// With real time the scheduler could delay a 10 ms read past the 15 ms
+	// timeout. Exercise both sides of the deadline on the same virtual clock.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		body := &upstreamIdleBody{ReadCloser: io.NopCloser(&slowReader{}), timeout: 15 * time.Millisecond, cancel: cancel}
+		defer body.Close()
 		buf := make([]byte, 1)
-		n, err := progress.Read(buf)
-		if err != nil || n != 1 {
-			t.Fatalf("Read = %q, %v; want one byte", buf[:n], err)
+		for range 8 {
+			n, err := body.Read(buf)
+			if err != nil || n != 1 || ctx.Err() != nil {
+				t.Fatalf("Read = %q, %v, context %v; want one byte", buf[:n], err, ctx.Err())
+			}
 		}
-	}
+		body.timeout = 5 * time.Millisecond
+		if n, err := body.Read(buf); n != 0 || !isUpstreamBodyTimeout(err) || ctx.Err() != context.Canceled {
+			t.Fatalf("late read = %d, %v, context %v; want timeout and cancellation", n, err, ctx.Err())
+		}
+	})
 }
 
 type slowReader struct{}
