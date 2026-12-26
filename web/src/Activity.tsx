@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button } from 'react-aria-components';
 import { api, type Activity } from './api';
-import { Confirm } from './components';
+import { Confirm, TableCell } from './components';
 
 export function bytes(n = 0) {
   if (n < 1024) return `${n} B`;
@@ -99,9 +99,13 @@ export function ClientDetails({ domain }: { domain: string }) {
       ) : (
         <>
           <div className="table-wrap">
-            <table aria-label={`Client IPs for ${domain}`}>
-              <thead>
-                <tr>
+            <table
+              role="table"
+              className="client-table data-table"
+              aria-label={`Client IPs for ${domain}`}
+            >
+              <thead role="rowgroup">
+                <tr role="row">
                   {[
                     'Client IP',
                     'Country',
@@ -113,16 +117,16 @@ export function ClientDetails({ domain }: { domain: string }) {
                     'Last seen',
                     'Actions',
                   ].map((label) => (
-                    <th key={label} scope="col">
+                    <th key={label} role="columnheader" scope="col">
                       {label}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody>
+              <tbody role="rowgroup">
                 {clients.slice(current * 20, current * 20 + 20).map((client) => (
-                  <tr key={client.ip}>
-                    <th scope="row">
+                  <tr key={client.ip} role="row" className="data-row">
+                    <th role="rowheader" scope="row">
                       {client.ip.startsWith('Other /') ? (
                         <code>{client.ip}</code>
                       ) : (
@@ -136,7 +140,7 @@ export function ClientDetails({ domain }: { domain: string }) {
                         </a>
                       )}
                     </th>
-                    <td>
+                    <TableCell label="Country">
                       {geolocation && geoAllowed && data.countries[client.ip] ? (
                         <span title={data.countries[client.ip].country}>
                           {data.countries[client.ip].flag} {data.countries[client.ip].country}
@@ -144,18 +148,20 @@ export function ClientDetails({ domain }: { domain: string }) {
                       ) : (
                         '—'
                       )}
-                    </td>
-                    <td>{bytes(client.received + client.sent)}</td>
-                    <td>{client.requests.toLocaleString()}</td>
-                    <td>{bytes(client.received)}</td>
-                    <td>{bytes(client.sent)}</td>
-                    <td>{client.errors.toLocaleString()}</td>
-                    <td>
+                    </TableCell>
+                    <TableCell label="Total traffic">
+                      {bytes(client.received + client.sent)}
+                    </TableCell>
+                    <TableCell label="Requests">{client.requests.toLocaleString()}</TableCell>
+                    <TableCell label="Received">{bytes(client.received)}</TableCell>
+                    <TableCell label="Sent">{bytes(client.sent)}</TableCell>
+                    <TableCell label="Errors">{client.errors.toLocaleString()}</TableCell>
+                    <TableCell label="Last seen">
                       {client.lastSeen
                         ? new Date(client.lastSeen * 1000).toLocaleTimeString()
                         : '—'}
-                    </td>
-                    <td>
+                    </TableCell>
+                    <TableCell>
                       {data.blockedRanges?.[client.ip] && (
                         <a href="/settings">Blocked by {data.blockedRanges[client.ip]}</a>
                       )}
@@ -185,7 +191,7 @@ export function ClientDetails({ domain }: { domain: string }) {
                             represent multiple users. Existing streams may continue.
                           </Confirm>
                         )}
-                    </td>
+                    </TableCell>
                   </tr>
                 ))}
               </tbody>

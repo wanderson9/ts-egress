@@ -2,7 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react';
 import { Button, Link } from 'react-aria-components';
 import { api, type Route, type Totals, type ServiceHealth } from './api';
 import { bytes, ClientDetails } from './Activity';
-import { Check, Confirm, Notice } from './components';
+import { Check, Confirm, Notice, TableCell } from './components';
 import { CertificateDialog, Reauthenticate, ServiceEditor } from './Dialogs';
 
 type Status = {
@@ -276,9 +276,9 @@ export function Dashboard() {
           <span>Last 24 hours of traffic · Resets on restart</span>
         </div>
         <div className="table-wrap">
-          <table className="site-table" aria-label="Service routes">
-            <thead>
-              <tr>
+          <table role="table" className="site-table data-table" aria-label="Service routes">
+            <thead role="rowgroup">
+              <tr role="row">
                 {[
                   'Domain',
                   'Enabled',
@@ -290,13 +290,13 @@ export function Dashboard() {
                   'Errors',
                   'Actions',
                 ].map((label) => (
-                  <th key={label} scope="col">
+                  <th key={label} role="columnheader" scope="col">
                     {label}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody>
+            <tbody role="rowgroup">
               {visibleRoutes.map((route) => {
                 const open = expanded.includes(route.domain),
                   total = sites[route.domain],
@@ -304,8 +304,8 @@ export function Dashboard() {
                   cert = statusError ? undefined : state?.certificate;
                 return (
                   <Fragment key={route.domain}>
-                    <tr>
-                      <th scope="row">
+                    <tr role="row" className="data-row">
+                      <th role="rowheader" scope="row">
                         <Button
                           className="site-toggle"
                           aria-expanded={open}
@@ -354,7 +354,7 @@ export function Dashboard() {
                           )}
                         </small>
                       </th>
-                      <td>
+                      <TableCell label="Enabled">
                         <Check
                           aria-label={`Enable ${route.domain}`}
                           isSelected={route.enabled}
@@ -370,16 +370,16 @@ export function Dashboard() {
                             setMessage('');
                           }}
                         />
-                      </td>
-                      <td>
+                      </TableCell>
+                      <TableCell label="Host">
                         <span
                           title={state?.host.detail}
                           className={state?.host.state === 'Offline' ? 'error' : ''}
                         >
                           {statusError ? 'Unknown' : (state?.host.state ?? 'Unknown')}
                         </span>
-                      </td>
-                      <td>
+                      </TableCell>
+                      <TableCell label="Certificate">
                         {cert ? (
                           <Button
                             className={`status-button ${['Expired', 'Invalid', 'Failed', 'Error', 'Memory only', 'Unreadable', 'Not yet valid'].includes(cert.state) ? 'error' : ''}`}
@@ -411,12 +411,14 @@ export function Dashboard() {
                             Expires {new Date(cert.expires).toLocaleDateString()}
                           </small>
                         )}
-                      </td>
-                      <td>{(total?.requests ?? 0).toLocaleString()}</td>
-                      <td>{bytes(total?.received)}</td>
-                      <td>{bytes(total?.sent)}</td>
-                      <td>{(total?.errors ?? 0).toLocaleString()}</td>
-                      <td>
+                      </TableCell>
+                      <TableCell label="Requests">
+                        {(total?.requests ?? 0).toLocaleString()}
+                      </TableCell>
+                      <TableCell label="Received">{bytes(total?.received)}</TableCell>
+                      <TableCell label="Sent">{bytes(total?.sent)}</TableCell>
+                      <TableCell label="Errors">{(total?.errors ?? 0).toLocaleString()}</TableCell>
+                      <TableCell>
                         <div className="row-actions">
                           <Button
                             className="secondary"
@@ -438,10 +440,10 @@ export function Dashboard() {
                             Remove
                           </Button>
                         </div>
-                      </td>
+                      </TableCell>
                     </tr>
-                    <tr hidden={!open}>
-                      <td colSpan={9} id={`activity-${route.domain}`}>
+                    <tr role="row" hidden={!open}>
+                      <td role="cell" colSpan={9} id={`activity-${route.domain}`}>
                         {open && (
                           <>
                             {state?.backend?.detail && !statusError && (

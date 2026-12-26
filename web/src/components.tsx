@@ -15,6 +15,20 @@ import {
   type TextFieldProps,
 } from 'react-aria-components';
 
+// Keep the column headings in the accessibility tree when the table reflows.
+export function TableCell({ label, children }: { label?: string; children: ReactNode }) {
+  return (
+    <td role="cell">
+      {label && (
+        <span className="cell-label" aria-hidden="true">
+          {label}
+        </span>
+      )}
+      {children}
+    </td>
+  );
+}
+
 export function Field({
   label,
   description,
