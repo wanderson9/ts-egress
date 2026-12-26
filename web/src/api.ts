@@ -77,7 +77,7 @@ export async function api<T>(
 export function safeHTTPS(value?: string): string | undefined {
   try {
     const url = new URL(value || '');
-    return url.protocol === 'https:' ? url.href : undefined;
+    return url.protocol === 'https:' && !url.username && !url.password ? url.href : undefined;
   } catch {
     return undefined;
   }

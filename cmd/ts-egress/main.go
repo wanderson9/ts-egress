@@ -188,7 +188,7 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 	}
 	// The dashboard is not listening yet, so nobody can be admitted before this.
 	owner := ownerLogin(st)
-	adopted, err := rt.store.AdoptOwner(owner)
+	adopted, err := rt.store.AdoptOwner(owner, int64(st.Self.UserID))
 	if err != nil {
 		fail(fmt.Errorf("save Tailscale administrator: %w", err))
 		return
@@ -215,7 +215,11 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		if err != nil || !rt.trusted(st) {
 			return "", errors.New("unverified tailnet")
 		}
-		return adminLogin(rt.store.Get(), st.CurrentTailnet.MagicDNSSuffix, who.Node, who.UserProfile)
+		login, err := adminLogin(rt.store.Get(), st.CurrentTailnet.MagicDNSSuffix, who.Node, who.UserProfile)
+		if err != nil {
+			return "", err
+		}
+		return login, rt.store.AuthorizeAdmin(login, int64(who.UserProfile.ID))
 	}
 	currentHost := func() (string, string) {
 		ctx, cancel := context.WithTimeout(attemptCtx, 3*time.Second)
@@ -578,7 +582,7 @@ func run() error {
 			}
 		}
 	}()
-	rt.setup = setup.New(store, rt, g, routesPath)
+	rt.setup = setup.New(store, rt)
 	if err := rt.setup.PrepareToken(); err != nil {
 		return fmt.Errorf("prepare first-run token: %w", err)
 	}

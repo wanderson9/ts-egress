@@ -105,6 +105,8 @@ Enroll the gateway as `tag:ts-egress`; make backend devices `tag:app-backend` (o
 
 Define ownership for your backend tags as well, and remove any existing broad allow-all rule that would override this restriction. A tagged gateway has no owning account, so set administrator login names during setup. An untagged gateway with no administrators adopts the account that authorized it. A tagged gateway with an empty allowlist admits nobody unless open access is explicitly enabled. Source builds restrict open access to untagged users on this tailnet and exclude shared devices from backend selection. In v0.2.3 open access also admits users from other tailnets who can reach a shared gateway. Keep an explicit allowlist and do not share this node.
 
+Named administrators in source builds must match both their login name and the Tailscale user ID recorded on first verified access. The default owner is bound during enrollment. Restrict dashboard access in Tailscale policy before adding names. Remove departing users promptly. If an account is replaced, remove and save the old entry before adding the replacement, or use offline recovery with an explicit replacement list. Resetting only the local password preserves those bindings.
+
 ### Upgrading to v0.2.2 or later
 
 - **Administrators.** An empty allowlist no longer admits everyone. An untagged gateway adopts the account that authorized it as administrator, so a single-user install needs no action. On a shared tailnet, that account should add other administrators in Settings. A tagged gateway denies everyone until administrators are set, so add them before upgrading, or use `-recover-admin -recover-admins` as described under [Backup and recovery](#backup-and-recovery).

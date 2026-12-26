@@ -18,6 +18,7 @@ export function Setup() {
     document.title = `${!session ? 'Gateway setup' : !session.authenticated ? (session.claimed ? 'Sign in' : 'Create administrator') : location.pathname === '/password' ? 'Change password' : 'Gateway setup'} · ts-egress`;
   }, [session?.authenticated, session?.claimed]);
   const [status, setStatus] = useState<SetupStatus>();
+  const [stale, setStale] = useState(false);
   const [draft, setDraft] = useState<Settings>(initial);
   const [allowAllTailnetUsers, setAllowAllTailnetUsers] = useState(false);
   const [password, setPassword] = useState('');
@@ -45,6 +46,7 @@ export function Setup() {
     setMessage('');
   }, [step]);
   function acceptStatus(data: SetupStatus) {
+    setStale(false);
     data.tailnet.peers = [...data.tailnet.peers]
       .map((p) => ({ ...p, ips: [...p.ips].sort() }))
       .sort((a, b) => (a.name || a.ips[0]).localeCompare(b.name || b.ips[0]));
@@ -108,7 +110,11 @@ export function Setup() {
           first = false;
         }
       } catch (e) {
-        if (active) setMessage((e as Error).message);
+        if (active) {
+          setStale(true);
+          setRequestedLoginURL(undefined);
+          setMessage((e as Error).message);
+        }
       }
       if (active && (step === 2 || (status?.settings.tailnetOnly && !session?.tailnet)))
         timer = setTimeout(poll, 3000);
@@ -133,7 +139,10 @@ export function Setup() {
         throw new Error(
           'Add a certificate contact email and accept the certificate terms to continue.',
         );
-      await api('/api/setup/settings', 'PUT', settings, { 'If-Match': String(settingsRevision) });
+      await api('/api/setup/settings', 'PUT', settings, {
+        'If-Match': String(settingsRevision),
+        ...(settings.openAccess ? { 'X-Confirm-Admin-Change': '1' } : {}),
+      });
       const data = await api<SetupStatus>('/api/setup/status');
       setDraft({ ...data.settings, admins: data.settings.admins ?? [] });
       setSettingsRevision(data.settingsRevision);
@@ -155,8 +164,12 @@ export function Setup() {
       setMessage((error as Error).message);
     }
   }
-  const tailnet = status?.tailnet;
-  const loginURL = safeHTTPS(tailnet?.authURL) ?? requestedLoginURL,
+  const tailnet = stale ? undefined : status?.tailnet;
+  const loginURL =
+      !session?.tailnet &&
+      !stale &&
+      (safeHTTPS(tailnet?.authURL) ??
+        (tailnet?.state === 'needs-login' ? requestedLoginURL : undefined)),
     adminURL = safeHTTPS(tailnet?.adminURL);
   const peers = tailnet?.peers ?? [];
   const chosenDevice = device;
@@ -171,8 +184,8 @@ export function Setup() {
   useEffect(() => {
     if (loginURL || tailnet?.state === 'connected' || tailnet?.state === 'error')
       setWaitingForLogin(false);
-    if (tailnet?.state === 'connected') setRequestedLoginURL(undefined);
-  }, [loginURL, tailnet?.state]);
+    if (tailnet?.state !== 'needs-login' || tailnet.authURL) setRequestedLoginURL(undefined);
+  }, [loginURL, tailnet?.state, tailnet?.authURL]);
   useEffect(() => {
     if (!waitingForLogin) return;
     const timer = setTimeout(() => {
@@ -181,17 +194,18 @@ export function Setup() {
     }, 30000);
     return () => clearTimeout(timer);
   }, [waitingForLogin]);
-  const connectionLabel =
-    (
-      {
-        'not-connected': 'Not connected',
-        connecting: 'Connecting…',
-        'needs-login': 'Signed out of Tailscale',
-        connected: 'Connected',
-        error: 'Connection error',
-        unknown: 'Connection status unavailable',
-      } as Record<string, string>
-    )[tailnet?.state ?? ''] ?? 'Checking Tailscale…';
+  const connectionLabel = stale
+    ? 'Connection status unavailable'
+    : ((
+        {
+          'not-connected': 'Not connected',
+          connecting: 'Connecting…',
+          'needs-login': 'Signed out of Tailscale',
+          connected: 'Connected',
+          error: 'Connection error',
+          unknown: 'Connection status unavailable',
+        } as Record<string, string>
+      )[tailnet?.state ?? ''] ?? 'Checking Tailscale…');
   const connectionTone = (
     ready
       ? 'ok'
@@ -497,7 +511,10 @@ export function Setup() {
                   description="Optional. Leave empty and the Tailscale account that authorizes this gateway becomes its administrator. A tagged gateway has no owning account, so list login names here."
                   isDisabled={session.tailnet && status.settings.connect}
                   value={draft.admins.join(',')}
-                  onChange={(value) => setDraft({ ...draft, admins: value.split(',') })}
+                  onChange={(value) => {
+                    if (value.trim()) setAllowAllTailnetUsers(false);
+                    setDraft({ ...draft, admins: value.split(',') });
+                  }}
                 />
                 {draft.admins.every((admin) => !admin.trim()) && (
                   <div className="settings-extra">

@@ -33,7 +33,7 @@ func TestTailnetOpenAdminAccessRequiresDedicatedConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := "egress.tail.ts.net"
-	h := s.gateway.AdminWithSetup("unused", host, "https://"+host, func(context.Context, string) (string, error) { return "me@example.com", nil }, s.Tailnet())
+	h := testGateway().AdminWithSetup("unused", host, "https://"+host, func(context.Context, string) (string, error) { return "me@example.com", nil }, s.Tailnet())
 	v = store.Get()
 	v.Admins = nil
 	v.OpenAccess = true
@@ -57,5 +57,59 @@ func TestTailnetOpenAdminAccessRequiresDedicatedConfirmation(t *testing.T) {
 		} else if w.Code != http.StatusNoContent {
 			t.Fatalf("confirmed save: %d %s", w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestAdminIDBindingAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Claim("initial test password"); err != nil {
+		t.Fatal(err)
+	}
+	const login = "admin@example.com"
+	if ok, err := s.AdoptOwner(login, 42); !ok || err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AuthorizeAdmin(login, 43); err == nil {
+		t.Fatal("replacement inherited owner login")
+	}
+	v := s.Get()
+	v.Admins = append(v.Admins, "other@example.com")
+	if err := s.Update(v); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AuthorizeAdmin("other@example.com", 7); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.AuthorizeAdmin("other@example.com", 8) == nil || s.AuthorizeAdmin(login, 43) == nil {
+		t.Fatal("binding lost")
+	}
+	if err := s.RecoverAdmin("replacement password", nil); err != nil {
+		t.Fatal(err)
+	}
+	if s.AuthorizeAdmin(login, 43) == nil {
+		t.Fatal("password reset changed admin identity")
+	}
+	if err := s.RecoverAdmin("replacement password", []string{login}); err != nil {
+		t.Fatal(err)
+	}
+	if s.AuthorizeAdmin(login, 43) != nil || s.AuthorizeAdmin("other@example.com", 7) == nil {
+		t.Fatal("offline recovery did not replace bindings")
+	}
+}
+
+func TestLocalSetupRequiresOpenAccessConfirmation(t *testing.T) {
+	s, store, _ := fixture(t)
+	cookie := request(s, "POST", "/api/setup/claim", claimBody(s, "long test password"), nil).Result().Cookies()[0]
+	body := `{"hostname":"gateway","admins":[],"openAccess":true}`
+	if w := request(s, "PUT", "/api/setup/settings", body, cookie); w.Code != 409 || store.Get().OpenAccess {
+		t.Fatal("unconfirmed open access", w.Code)
 	}
 }

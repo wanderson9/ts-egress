@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,15 +17,16 @@ import (
 )
 
 type Settings struct {
-	Hostname     string   `json:"hostname"`
-	Admins       []string `json:"admins"`
-	OpenAccess   bool     `json:"openAccess"`
-	Email        string   `json:"email"`
-	AcceptTerms  bool     `json:"acceptTerms"`
-	Connect      bool     `json:"connect"`
-	TailnetOnly  bool     `json:"tailnetOnly"`
-	PasswordHash string   `json:"-"`
-	TailnetID    string   `json:"-"`
+	Hostname     string           `json:"hostname"`
+	Admins       []string         `json:"admins"`
+	OpenAccess   bool             `json:"openAccess"`
+	Email        string           `json:"email"`
+	AcceptTerms  bool             `json:"acceptTerms"`
+	Connect      bool             `json:"connect"`
+	TailnetOnly  bool             `json:"tailnetOnly"`
+	PasswordHash string           `json:"-"`
+	TailnetID    string           `json:"-"`
+	adminIDs     map[string]int64 // immutable once stored, never accepted from the API
 }
 
 // Admits reports whether a verified Tailscale login may administer the gateway.
@@ -41,8 +43,9 @@ func (v Settings) Admits(login string) bool {
 
 type diskSettings struct {
 	Settings
-	PasswordHash string `json:"passwordHash"`
-	BoundTailnet string `json:"tailnetID,omitempty"`
+	PasswordHash string           `json:"passwordHash"`
+	BoundTailnet string           `json:"tailnetID,omitempty"`
+	AdminIDs     map[string]int64 `json:"adminIDs,omitempty"`
 }
 type Store struct {
 	mu       sync.RWMutex
@@ -73,6 +76,7 @@ func Open(dir string) (*Store, error) {
 	s.value = d.Settings
 	s.value.PasswordHash = d.PasswordHash
 	s.value.TailnetID = d.BoundTailnet
+	s.value.adminIDs = d.AdminIDs
 	if s.value.PasswordHash == "" {
 		return nil, errors.New("existing settings contain no administrator password")
 	}
@@ -98,7 +102,7 @@ func (s *Store) Get() Settings {
 	return v
 }
 func (s *Store) write(v Settings) error {
-	b, err := json.MarshalIndent(diskSettings{Settings: v, PasswordHash: v.PasswordHash, BoundTailnet: v.TailnetID}, "", "  ")
+	b, err := json.MarshalIndent(diskSettings{Settings: v, PasswordHash: v.PasswordHash, BoundTailnet: v.TailnetID, AdminIDs: v.adminIDs}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -159,7 +163,7 @@ func (s *Store) ChangePassword(current, next string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if bcrypt.CompareHashAndPassword([]byte(s.value.PasswordHash), []byte(current)) != nil {
+	if len(current) > 72 || bcrypt.CompareHashAndPassword([]byte(s.value.PasswordHash), []byte(current)) != nil {
 		return errors.New("current password is incorrect")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
@@ -192,7 +196,8 @@ func (s *Store) RecoverAdmin(next string, admins []string) error {
 	v := s.value
 	v.PasswordHash = string(hash)
 	if admins != nil {
-		v.Admins = admins
+		v.Admins = slices.Clone(admins)
+		v.adminIDs = nil
 		v.OpenAccess = false
 	}
 	return s.write(v)
@@ -247,20 +252,27 @@ func (s *Store) UpdateAtRevision(v Settings, revision uint64, check bool) error 
 	v.PasswordHash = s.value.PasswordHash
 	v.TailnetOnly = s.value.TailnetOnly
 	v.TailnetID = s.value.TailnetID
+	v.adminIDs = map[string]int64{}
+	for _, login := range v.Admins {
+		if id := s.value.adminIDs[login]; id > 0 {
+			v.adminIDs[login] = id
+		}
+	}
 	return s.write(v)
 }
 
 // AdoptOwner makes the Tailscale account that authorized this gateway its
 // administrator when nobody has been chosen. It never replaces an existing
 // allowlist or an explicit open access choice.
-func (s *Store) AdoptOwner(login string) (bool, error) {
+func (s *Store) AdoptOwner(login string, id int64) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if login == "" || len(s.value.Admins) > 0 || s.value.OpenAccess {
+	if login == "" || id <= 0 || len(s.value.Admins) > 0 || s.value.OpenAccess {
 		return false, nil
 	}
 	v := s.value
 	v.Admins = []string{login}
+	v.adminIDs = map[string]int64{login: id}
 	if err := s.write(v); err != nil {
 		return false, err
 	}
@@ -314,5 +326,32 @@ func (s *Store) BindTailnet(id string) error {
 	}
 	v := s.value
 	v.TailnetID = id
+	return s.write(v)
+}
+
+// AuthorizeAdmin binds each named login to the first verified user ID. A
+// replacement account cannot inherit a previously bound login. An explicit
+// administrator removal or offline allowlist recovery clears the binding.
+func (s *Store) AuthorizeAdmin(login string, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.value
+	if id <= 0 || !v.Admits(login) {
+		return errors.New("identity not admitted")
+	}
+	if len(v.Admins) == 0 {
+		return nil
+	}
+	if existing, ok := v.adminIDs[login]; ok {
+		if existing != id {
+			return errors.New("Tailscale administrator identity changed")
+		}
+		return nil
+	}
+	v.adminIDs = maps.Clone(v.adminIDs)
+	if v.adminIDs == nil {
+		v.adminIDs = map[string]int64{}
+	}
+	v.adminIDs[login] = id
 	return s.write(v)
 }

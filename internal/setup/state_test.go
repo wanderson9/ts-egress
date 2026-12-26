@@ -62,7 +62,7 @@ func TestPrivateClaimToken(t *testing.T) {
 		if err != nil || strings.TrimSpace(string(b)) != s.SetupToken() {
 			t.Fatal("wrong token")
 		}
-		next := New(store, rt, s.gateway, s.routesPath)
+		next := New(store, rt)
 		if next.SetupToken() == s.SetupToken() {
 			t.Fatal("reused token")
 		}

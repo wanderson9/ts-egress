@@ -16,7 +16,7 @@ func TestTailnetAdminRemovalRequiresConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	host := "egress.tail.ts.net"
-	h := s.gateway.AdminWithSetup("unused", host, "https://"+host, func(context.Context, string) (string, error) { return "me@example.com", nil }, s.Tailnet())
+	h := testGateway().AdminWithSetup("unused", host, "https://"+host, func(context.Context, string) (string, error) { return "me@example.com", nil }, s.Tailnet())
 	status := httptest.NewRecorder()
 	h.ServeHTTP(status, httptest.NewRequest("GET", "https://"+host+"/api/setup/status", nil))
 	if !strings.Contains(status.Body.String(), `"identity":"me@example.com"`) {

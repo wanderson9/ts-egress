@@ -28,6 +28,7 @@ func (f *fakeRuntime) Logout(context.Context) error { f.logouts.Add(1); return n
 func (f *fakeRuntime) Status(context.Context) Status {
 	return Status{State: "not-connected", Peers: []Peer{}}
 }
+func testGateway() *gateway.Gateway { return gateway.New((&net.Dialer{}).DialContext) }
 func fixture(t *testing.T) (*Server, *Store, *fakeRuntime) {
 	t.Helper()
 	dir := t.TempDir()
@@ -36,17 +37,13 @@ func fixture(t *testing.T) (*Server, *Store, *fakeRuntime) {
 		t.Fatal(err)
 	}
 	rt := &fakeRuntime{}
-	g := gateway.New((&net.Dialer{}).DialContext)
-	return New(store, rt, g, filepath.Join(dir, "routes.json")), store, rt
+	return New(store, rt), store, rt
 }
 func request(s *Server, method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, "http://localhost:8080"+path, strings.NewReader(body))
 	r.Header.Set("Origin", "http://localhost:8080")
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("X-TS-Egress", "1")
-	if path == "/api/routes" && method == "PUT" {
-		r.Header.Set("If-Match", strconv.FormatUint(s.gateway.Revision(), 10))
-	}
 	if path == "/api/setup/settings" && method == "PUT" {
 		r.Header.Set("If-Match", strconv.FormatUint(s.store.Revision(), 10))
 	}
@@ -146,10 +143,10 @@ func TestSetupLifecycle(t *testing.T) {
 	if info.Mode().Perm() != 0600 {
 		t.Fatal("settings permissions")
 	}
-	if w := request(s, "GET", "/dashboard", "", cookie); w.Code != 200 || !strings.Contains(w.Body.String(), "Services · ts-egress") {
-		t.Fatal("dashboard unavailable")
+	if w := request(s, "GET", "/dashboard", "", cookie); w.Code != 403 {
+		t.Fatal("local dashboard available")
 	}
-	if w := request(s, "PUT", "/api/routes", `[{"domain":"app.example.com","upstream":"http://peer:3000","enabled":true}]`, cookie); w.Code != 204 {
+	if w := request(s, "PUT", "/api/routes", `[{"domain":"app.example.com","upstream":"http://peer:3000","enabled":true}]`, cookie); w.Code != 403 {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if w := request(s, "POST", "/api/setup/logout", `{}`, cookie); w.Code != 204 {
@@ -262,7 +259,7 @@ func TestPasswordChangePersistsAndRevokesSession(t *testing.T) {
 	}
 	before = store.Revision()
 	identity := func(context.Context, string) (string, error) { return "admin@example.com", nil }
-	private := s.gateway.AdminWithSetup(s.routesPath, "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
+	private := testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
 	denied := httptest.NewRequest("POST", "https://egress.tail.ts.net/api/setup/password", strings.NewReader(`{"current":"initial administrator password","next":"replacement administrator password"}`))
 	denied.Header.Set("Origin", "https://egress.tail.ts.net")
 	denied.Header.Set("Content-Type", "application/json")
@@ -411,11 +408,11 @@ func TestAdoptOwnerOnlyWhenNobodyChosen(t *testing.T) {
 	if err := store.Claim("a long test password"); err != nil {
 		t.Fatal(err)
 	}
-	if adopted, err := store.AdoptOwner(""); adopted || err != nil {
+	if adopted, err := store.AdoptOwner("", 0); adopted || err != nil {
 		t.Fatalf("adopted an empty login: %v %v", adopted, err)
 	}
 	revision := store.Revision()
-	if adopted, err := store.AdoptOwner("me@example.com"); !adopted || err != nil {
+	if adopted, err := store.AdoptOwner("me@example.com", 7); !adopted || err != nil {
 		t.Fatalf("owner not adopted: %v %v", adopted, err)
 	}
 	if store.Revision() == revision {
@@ -425,7 +422,7 @@ func TestAdoptOwnerOnlyWhenNobodyChosen(t *testing.T) {
 	if err != nil || !reopened.Get().Admits("me@example.com") || reopened.Get().Admits("other@example.com") {
 		t.Fatalf("adoption not persisted: %v %+v", err, reopened.Get())
 	}
-	if adopted, err := store.AdoptOwner("other@example.com"); adopted || err != nil || store.Get().Admits("other@example.com") {
+	if adopted, err := store.AdoptOwner("other@example.com", 8); adopted || err != nil || store.Get().Admits("other@example.com") {
 		t.Fatalf("replaced an existing administrator: %v %v", adopted, err)
 	}
 	_, open, _ := fixture(t)
@@ -437,7 +434,7 @@ func TestAdoptOwnerOnlyWhenNobodyChosen(t *testing.T) {
 	if err := open.Update(v); err != nil {
 		t.Fatal(err)
 	}
-	if adopted, err := open.AdoptOwner("me@example.com"); adopted || err != nil || len(open.Get().Admins) != 0 {
+	if adopted, err := open.AdoptOwner("me@example.com", 7); adopted || err != nil || len(open.Get().Admins) != 0 {
 		t.Fatalf("overrode explicit open access: %v %v", adopted, err)
 	}
 }
@@ -493,7 +490,7 @@ func TestTailnetHandoffEnforcement(t *testing.T) {
 	}
 	// The private handler must remain behind Host and WhoIs checks.
 	identity := func(context.Context, string) (string, error) { return "you@example.com", nil }
-	h := s.gateway.AdminWithSetup(s.routesPath, "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
+	h := testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://egress.tail.ts.net/api/setup/session", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"tailnet":true`) {
@@ -504,7 +501,7 @@ func TestTailnetHandoffEnforcement(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `data-page="setup"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	h = s.gateway.AdminWithSetup(s.routesPath, "egress.tail.ts.net", "https://egress.tail.ts.net", func(context.Context, string) (string, error) { return "", nil }, s.Tailnet())
+	h = testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", func(context.Context, string) (string, error) { return "", nil }, s.Tailnet())
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://egress.tail.ts.net/api/setup/status", nil))
 	if w.Code != 403 {
@@ -524,7 +521,7 @@ func TestTailnetLogout(t *testing.T) {
 		t.Fatal("local logout allowed", w.Code, rt.logouts.Load())
 	}
 	identity := func(context.Context, string) (string, error) { return "you@example.com", nil }
-	h := s.gateway.AdminWithSetup(s.routesPath, "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
+	h := testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", identity, s.Tailnet())
 	r := httptest.NewRequest("POST", "https://egress.tail.ts.net/api/setup/tailscale/logout", strings.NewReader(`{}`))
 	r.Header.Set("Origin", "https://egress.tail.ts.net")
 	r.Header.Set("Content-Type", "application/json")

@@ -41,7 +41,6 @@ type Runtime interface {
 }
 type session struct{ expires time.Time }
 type tailnetKey struct{}
-type sessionKey struct{}
 
 // Tailnet is used only behind the gateway's Host + WhoIs authorization wrapper.
 func (s *Server) Tailnet() http.Handler {
@@ -53,8 +52,6 @@ func (s *Server) Tailnet() http.Handler {
 type Server struct {
 	store              *Store
 	runtime            Runtime
-	gateway            *gateway.Gateway
-	routesPath         string
 	mu                 sync.Mutex
 	credentialsMu      sync.Mutex // Serializes validation/issuance with password changes/revocation.
 	sessions           map[string]session
@@ -63,8 +60,8 @@ type Server struct {
 	setupToken         string
 }
 
-func New(store *Store, runtime Runtime, g *gateway.Gateway, routesPath string) *Server {
-	return &Server{store: store, runtime: runtime, gateway: g, routesPath: routesPath, sessions: map[string]session{}, setupToken: token()}
+func New(store *Store, runtime Runtime) *Server {
+	return &Server{store: store, runtime: runtime, sessions: map[string]session{}, setupToken: token()}
 }
 
 // SetupToken proves that whoever claims an unclaimed gateway can read its private state,
@@ -90,7 +87,7 @@ func (s *Server) issue(w http.ResponseWriter) {
 	// Bound session memory, and invalidate previous sessions on a new login.
 	t := token()
 	s.sessions = map[string]session{t: {expires: time.Now().Add(8 * time.Hour)}}
-	http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Value: t, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 8 * 3600})
+	http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Value: t, Path: "/api/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 8 * 3600})
 }
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
@@ -199,11 +196,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "sign in required", 401)
 			return
 		}
-		if !private {
-			if cookie, err := r.Cookie("ts_egress_session"); err == nil {
-				r = r.WithContext(context.WithValue(r.Context(), sessionKey{}, cookie.Value))
-			}
-		}
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/version":
 			ui.VersionInfo(w, r)
@@ -266,10 +258,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"authURL": authURL})
 		case r.Method == "POST" && r.URL.Path == "/api/setup/logout":
+			if private {
+				http.Error(w, "use the local console", 403)
+				return
+			}
 			s.mu.Lock()
 			s.sessions = map[string]session{}
 			s.mu.Unlock()
-			http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			w.WriteHeader(204)
 		case r.Method == "GET" && r.URL.Path == "/api/setup/status":
 			w.Header().Set("Content-Type", "application/json")
@@ -279,10 +275,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if private {
 				st.AuthURL = ""
 			}
+			if !private {
+				st.Peers = []Peer{}
+			}
 			if !private && settings.TailnetOnly {
 				settings.Admins = nil
 				settings.Email = ""
-				st.Peers = []Peer{}
 			}
 			json.NewEncoder(w).Encode(map[string]any{"settings": settings, "settingsRevision": revision, "tailnet": st, "identity": gateway.AdminIdentity(r.Context())})
 		case r.Method == "POST" && r.URL.Path == "/api/setup/password":
@@ -316,7 +314,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			s.sessions = map[string]session{}
 			s.mu.Unlock()
 			if _, err := r.Cookie("ts_egress_session"); err == nil {
-				http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+				http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == "PUT" && r.URL.Path == "/api/setup/settings":
@@ -325,10 +323,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid settings JSON", 400)
 				return
 			}
-			current := s.store.Get()
+			current, observed := s.store.Snapshot()
+			if !private && current.TailnetOnly {
+				http.Error(w, "use the tailnet dashboard", 403)
+				return
+			}
 			needsConfirm := private && requiresAdminConfirmation(current.Admins, v.Admins, gateway.AdminIdentity(r.Context()))
 			confirmed := r.Header.Get("X-Confirm-Admin-Lockout") == "1"
-			if len(current.Admins) > 0 && len(v.Admins) == 0 {
+			if len(v.Admins) == 0 && (len(current.Admins) > 0 || v.OpenAccess && !current.OpenAccess) {
+				needsConfirm = true
 				confirmed = r.Header.Get("X-Confirm-Admin-Change") == "1"
 			}
 			if needsConfirm && !confirmed {
@@ -336,7 +339,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			revision, err := strconv.ParseUint(r.Header.Get("If-Match"), 10, 64)
-			if err != nil {
+			if err != nil || revision != observed {
 				http.Error(w, "settings changed; reload before saving", http.StatusConflict)
 				return
 			}
@@ -352,10 +355,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				s.runtime.Connect()
 			}
 			w.WriteHeader(204)
-		case r.Method == "GET" && r.URL.Path == "/dashboard":
-			ui.Serve(w, r, "dashboard")
-		case r.URL.Path == "/api/status" || r.URL.Path == "/api/routes" || r.URL.Path == "/api/activity" || r.URL.Path == "/api/certificate/retry":
-			s.dashboard(r.Host, origin).ServeHTTP(w, r)
+		case r.URL.Path == "/dashboard" || r.URL.Path == "/api/routes" || r.URL.Path == "/api/status" || r.URL.Path == "/api/activity" || r.URL.Path == "/api/certificate/retry":
+			http.Error(w, "use the tailnet dashboard", http.StatusForbidden)
 		default:
 			http.NotFound(w, r)
 		}
@@ -384,7 +385,4 @@ func excludesAdmin(admins []string, actor string) bool {
 // restricted list to empty is a security-sensitive public exposure change.
 func requiresAdminConfirmation(current, next []string, actor string) bool {
 	return len(current) > 0 && len(next) == 0 || excludesAdmin(next, actor)
-}
-func (s *Server) dashboard(host, origin string) http.Handler {
-	return s.gateway.AdminOrigin(s.routesPath, host, origin, func(context.Context, string) (string, error) { return "local administrator", nil })
 }

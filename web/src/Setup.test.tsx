@@ -80,5 +80,6 @@ describe('first setup administrator access', () => {
     );
     const saveCall = fetcher.mock.calls.find(([url]) => url === '/api/setup/settings');
     expect(JSON.parse(String(saveCall?.[1]?.body)).openAccess).toBe(true);
+    expect(saveCall?.[1]?.headers).toMatchObject({ 'X-Confirm-Admin-Change': '1' });
   });
 });
