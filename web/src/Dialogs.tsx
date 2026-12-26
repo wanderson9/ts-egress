@@ -34,10 +34,12 @@ export function Popup({
 }
 export function ServiceEditor({
   route,
+  domainTaken,
   onSave,
   onClose,
 }: {
   route?: Route;
+  domainTaken?: (domain: string) => boolean;
   onSave: (route: Route) => void;
   onClose: () => void;
 }) {
@@ -61,9 +63,13 @@ export function ServiceEditor({
     setLoading(true);
     try {
       const data = await api<SetupStatus>('/api/setup/status');
+      if (data.tailnet.state && data.tailnet.state !== 'connected') {
+        throw new Error('Tailscale host list unavailable.');
+      }
       setPeers([...data.tailnet.peers].sort((a, b) => a.name.localeCompare(b.name)));
       setError('');
     } catch (e) {
+      setPeers([]);
       setError((e as Error).message);
     } finally {
       setLoading(false);
@@ -100,6 +106,10 @@ export function ServiceEditor({
             setDomainError(
               'Enter a lowercase public DNS name with at least one dot (not an IP address).',
             );
+            return;
+          }
+          if (domainTaken?.(normalizedDomain)) {
+            setDomainError('Domain already configured.');
             return;
           }
           setDomainError('');
@@ -169,6 +179,11 @@ export function ServiceEditor({
               ? 'The device at this address changed.'
               : 'This service has no saved device ID.'}{' '}
             Verify the device before selecting it. Requests are blocked until you save.
+            {peerID && current?.id && (
+              <span className="device-change">
+                Saved ID {peerID} · Current ID {current.id}
+              </span>
+            )}
           </p>
         )}
         <div className="device-details">

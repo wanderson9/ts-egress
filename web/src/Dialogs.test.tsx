@@ -123,6 +123,9 @@ it('requires deliberate selection when a device name is recycled', async () => {
   expect((await screen.findByRole('alert')).textContent).toContain(
     'device at this address changed',
   );
+  expect(screen.getByRole('alert').textContent).toContain(
+    'Saved ID old-device · Current ID new-device',
+  );
   const save = screen.getByRole('button', { name: 'Update service' }) as HTMLButtonElement;
   expect(save.disabled).toBe(true);
   const user = userEvent.setup();

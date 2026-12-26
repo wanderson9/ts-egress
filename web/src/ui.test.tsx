@@ -163,25 +163,40 @@ describe('React Aria interfaces', () => {
   it('does not reuse saved backend health for unsaved routes', async () => {
     vi.stubGlobal(
       'fetch',
-      vi.fn(async () =>
-        response({
-          routes: [{ domain: 'app.example.com', upstream: 'http://server:3000', enabled: true }],
-          revision: 1,
-          health: {
-            'app.example.com': {
-              host: { state: 'Online' },
-              backend: { state: 'Online' },
-              certificate: { state: 'Valid' },
-            },
-          },
-        }),
+      vi.fn(async (path: string) =>
+        path === '/api/setup/status'
+          ? response({
+              tailnet: { peers: [{ id: 'device', name: 'server', ips: [], online: true }] },
+            })
+          : response({
+              routes: [
+                {
+                  domain: 'app.example.com',
+                  upstream: 'http://server:3000',
+                  enabled: true,
+                  peerID: 'device',
+                },
+              ],
+              revision: 1,
+              health: {
+                'app.example.com': {
+                  host: { state: 'Online' },
+                  backend: { state: 'Online' },
+                  certificate: { state: 'Valid' },
+                },
+              },
+            }),
       ),
     );
     const user = userEvent.setup();
     render(<Dashboard />);
     await screen.findByRole('img', { name: 'Backend Online' });
-    await user.click(screen.getByRole('checkbox', { name: 'Enable app.example.com' }));
-    await user.click(screen.getByRole('checkbox', { name: 'Enable app.example.com' }));
+    await user.click(screen.getByRole('button', { name: 'Edit app.example.com' }));
+    const port = await screen.findByLabelText('Port');
+    await user.clear(port);
+    await user.type(port, '4000');
+    await user.click(screen.getByRole('button', { name: 'Update service' }));
+    expect(screen.getByText('Unsaved changes')).toBeTruthy();
     expect(screen.getByRole('img', { name: 'Backend unknown' })).toBeTruthy();
   });
   it('shows the running version and a confirmed update link', async () => {

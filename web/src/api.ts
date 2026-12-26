@@ -63,6 +63,9 @@ export async function api<T>(
   const response = await fetch(path, {
     method,
     credentials: 'same-origin',
+    redirect: 'error',
+    // A stalled status poll must eventually mark observations as stale.
+    signal: method === 'GET' ? AbortSignal.timeout(15_000) : undefined,
     headers:
       method === 'GET'
         ? headers

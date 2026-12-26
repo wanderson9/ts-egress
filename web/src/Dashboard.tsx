@@ -12,6 +12,67 @@ type Status = {
   health?: Record<string, ServiceHealth>;
   connection?: { needsLogin: boolean };
 };
+// Summarize the same saved and draft routes used for the revision-checked write.
+// Never include a draft password in the dialog.
+function routeChanges(saved: Route[], draft: Route[]) {
+  const previous = new Map(saved.map((route) => [route.domain, route]));
+  const changes: { domain: string; summary: string; removeAuth: boolean; stopStreams: boolean }[] =
+    [];
+  for (const route of draft) {
+    const old = previous.get(route.domain);
+    previous.delete(route.domain);
+    if (
+      old &&
+      old.upstream === route.upstream &&
+      old.peerID === route.peerID &&
+      old.enabled === route.enabled &&
+      old.basicAuthUser === route.basicAuthUser &&
+      !!old.basicAuth === !!route.basicAuth &&
+      !route.basicAuthPassword
+    )
+      continue;
+    const removeAuth = !!old?.basicAuth && !route.basicAuth;
+    const access = !route.enabled
+      ? 'Disabled'
+      : !route.peerID
+        ? 'Blocked until you select a device'
+        : 'Public route';
+    const auth = removeAuth
+      ? 'Remove Basic authentication'
+      : route.basicAuthPassword
+        ? 'Set new Basic password'
+        : route.basicAuth
+          ? 'Basic authentication'
+          : route.enabled && route.peerID
+            ? 'No gateway authentication'
+            : '';
+    changes.push({
+      domain: route.domain,
+      summary: [
+        access,
+        route.upstream,
+        old?.peerID && route.peerID && old.peerID !== route.peerID
+          ? 'New device ' + route.peerID
+          : '',
+        auth,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+      removeAuth,
+      stopStreams: !!old?.enabled && !!old.peerID,
+    });
+  }
+  for (const old of previous.values()) {
+    changes.push({
+      domain: old.domain,
+      summary: 'Remove service',
+      removeAuth: !!old.basicAuth,
+      stopStreams: old.enabled && !!old.peerID,
+    });
+  }
+  return changes;
+}
+
 export function Dashboard() {
   useEffect(() => {
     document.title = 'Services · ts-egress';
@@ -19,12 +80,13 @@ export function Dashboard() {
   const [routes, setRoutes] = useState<Route[]>([]),
     [sites, setSites] = useState<Record<string, Totals>>({}),
     [health, setHealth] = useState<Record<string, ServiceHealth>>({});
-  const [dirty, setDirty] = useState(false),
-    [loaded, setLoaded] = useState(false),
+  const [savedRoutes, setSavedRoutes] = useState<Route[]>([]);
+  const changes = routeChanges(savedRoutes, routes);
+  const dirty = changes.length > 0;
+  const [loaded, setLoaded] = useState(false),
     [message, setMessage] = useState(''),
     [statusError, setStatusError] = useState('');
   const [revision, setRevision] = useState(0);
-  const originalRoutes = useRef<Route[]>([]);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
   const savingRef = useRef(false);
@@ -60,8 +122,7 @@ export function Dashboard() {
       accept(data);
       setRevision(data.revision);
       setRoutes(data.routes);
-      originalRoutes.current = data.routes;
-      setDirty(false);
+      setSavedRoutes(data.routes);
       setLoaded(true);
     } finally {
       loadingRef.current = false;
@@ -72,6 +133,8 @@ export function Dashboard() {
     await load();
   }
   useEffect(() => {
+    // A dialog owns its starting revision, even before the first field edit.
+    if (editor) return;
     let active = true,
       timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -83,7 +146,7 @@ export function Dashboard() {
           setLoaded(true);
           if (!dirty && !savingRef.current && !loadingRef.current) {
             setRoutes(data.routes);
-            originalRoutes.current = data.routes;
+            setSavedRoutes(data.routes);
             setRevision(data.revision);
           }
         }
@@ -97,17 +160,17 @@ export function Dashboard() {
       active = false;
       clearTimeout(timer);
     };
-  }, [dirty]);
+  }, [dirty, editor]);
   useEffect(() => {
     const listener = (e: BeforeUnloadEvent) => {
-      if (dirty) {
+      if (dirty || editor) {
         e.preventDefault();
         e.returnValue = '';
       }
     };
     window.addEventListener('beforeunload', listener);
     return () => window.removeEventListener('beforeunload', listener);
-  }, [dirty]);
+  }, [dirty, editor]);
   async function save() {
     if (savingRef.current || loadingRef.current) return;
     savingRef.current = true;
@@ -117,12 +180,7 @@ export function Dashboard() {
     try {
       await api('/api/routes', 'PUT', routes, {
         'If-Match': String(revision),
-        ...(originalRoutes.current.some(
-          (old) =>
-            old.basicAuth && !routes.some((next) => next.domain === old.domain && next.basicAuth),
-        )
-          ? { 'X-Confirm-Auth-Removal': '1' }
-          : {}),
+        ...(changes.some((change) => change.removeAuth) ? { 'X-Confirm-Auth-Removal': '1' } : {}),
       });
       persisted = true;
       setRoutes((current) => current.map(({ basicAuthPassword, ...route }) => route));
@@ -130,8 +188,7 @@ export function Dashboard() {
       accept(data);
       setRevision(data.revision);
       setRoutes(data.routes);
-      originalRoutes.current = data.routes;
-      setDirty(false);
+      setSavedRoutes(data.routes);
       setMessage('Changes saved.');
     } catch (e) {
       if (persisted) {
@@ -189,13 +246,15 @@ export function Dashboard() {
             isDisabled={!dirty || saving || loading}
             onConfirm={save}
           >
-            Enabled services will be public. Removed or disabled services stop accepting new proxied
-            requests and end active streams.
-            {originalRoutes.current.some(
-              (old) =>
-                old.basicAuth &&
-                !routes.some((route) => route.domain === old.domain && route.basicAuth),
-            ) && ' Removing HTTP Basic authentication exposes that service to the public.'}
+            {changes.map(({ domain, summary }) => (
+              <span className="service-change" key={domain}>
+                <strong>{domain}</strong>
+                <br />
+                {summary}
+              </span>
+            ))}
+            {changes.some((change) => change.stopStreams) &&
+              'Active streams on changed services will end.'}
           </Confirm>
         </div>
       </div>
@@ -301,10 +360,14 @@ export function Dashboard() {
                           isSelected={route.enabled}
                           isDisabled={saving || loading}
                           onChange={(enabled) => {
+                            if (enabled && !route.peerID) {
+                              setEditor({ route: { ...route, enabled: true } });
+                              return;
+                            }
                             setRoutes((prev) =>
                               prev.map((r) => (r.domain === route.domain ? { ...r, enabled } : r)),
                             );
-                            setDirty(true);
+                            setMessage('');
                           }}
                         />
                       </td>
@@ -369,7 +432,7 @@ export function Dashboard() {
                             aria-label={`Remove ${route.domain}`}
                             onPress={() => {
                               setRoutes((prev) => prev.filter((r) => r.domain !== route.domain));
-                              setDirty(true);
+                              setMessage('');
                             }}
                           >
                             Remove
@@ -418,25 +481,21 @@ export function Dashboard() {
       {editor && (
         <ServiceEditor
           route={editor.route}
+          domainTaken={(domain) =>
+            routes.some((r) => r.domain === domain && domain !== editor.route?.domain)
+          }
           onClose={() => {
             if (!saving && !loading) setEditor(undefined);
           }}
           onSave={(route) => {
             if (savingRef.current || loading) return;
-            if (
-              routes.some((r) => r.domain === route.domain && r.domain !== editor.route?.domain)
-            ) {
-              setMessage('Domain already configured.');
-              return;
-            }
             setRoutes((prev) =>
               editor.route
                 ? prev.map((r) => (r.domain === editor.route?.domain ? route : r))
                 : [...prev, route],
             );
-            setDirty(true);
+            setMessage('');
             setEditor(undefined);
-            setMessage('Save changes to apply.');
           }}
         />
       )}

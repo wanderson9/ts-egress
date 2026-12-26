@@ -560,3 +560,12 @@ code {
 .react-aria-Dialog .react-aria-Checkbox {
   margin: 8px 0;
 }
+
+.service-change,
+.device-change {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.service-change {
+  margin-bottom: 10px;
+}

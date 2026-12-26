@@ -175,3 +175,91 @@ it('locks route editing and ignores stale polling responses during a delayed sav
   expect(document.body.textContent).toContain('app.example.com');
   expect(screen.queryByText('stale.example.com')).toBeNull();
 });
+
+it('holds the original revision while the editor is open and describes removed authentication', async () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  const schedule = globalThis.setTimeout;
+  let poll!: () => Promise<void>;
+  vi.stubGlobal(
+    'setTimeout',
+    (callback: () => Promise<void>, delay: number, ...args: unknown[]) => {
+      if (delay === 5000) {
+        poll = callback;
+        return 12345678;
+      }
+      return schedule(callback, delay, ...args);
+    },
+  );
+  const route = {
+    domain: 'app.example.com',
+    enabled: true,
+    upstream: 'http://server:3000',
+    peerID: 'device',
+    basicAuthUser: 'reader',
+    basicAuth: true,
+  };
+  let revision = 1;
+  const fetcher = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path === '/api/setup/status')
+      return response({
+        tailnet: { peers: [{ id: 'device', name: 'server', ips: [], online: true }] },
+      });
+    if (init?.method === 'PUT') return new Response('reload before saving', { status: 409 });
+    return response({ revision, routes: [route] });
+  });
+  vi.stubGlobal('fetch', fetcher);
+  render(<Dashboard />);
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole('button', { name: 'Edit app.example.com' }));
+  revision = 2;
+  await act(async () => {
+    await poll();
+  });
+  await user.click(screen.getByRole('checkbox', { name: 'Require HTTP Basic authentication' }));
+  await user.click(screen.getByRole('button', { name: 'Update service' }));
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  const confirm = screen.getByRole('alertdialog');
+  expect(confirm.textContent).toContain('app.example.com');
+  expect(confirm.textContent).toContain('Remove Basic authentication');
+  await user.click(screen.getByRole('button', { name: 'Confirm' }));
+  expect(await screen.findByRole('alert')).toHaveProperty('textContent', 'reload before saving');
+  expect(fetcher.mock.calls.find(([, init]) => init?.method === 'PUT')?.[1]?.headers).toMatchObject(
+    {
+      'If-Match': '1',
+      'X-Confirm-Auth-Removal': '1',
+    },
+  );
+});
+
+it('distinguishes deleting a protected service from making it public and clears reverted edits', async () => {
+  vi.stubGlobal('CSS', { escape: (value: string) => value });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      response({
+        revision: 1,
+        routes: [
+          {
+            domain: 'private.example.com',
+            enabled: true,
+            upstream: 'http://server:3000',
+            peerID: 'device',
+            basicAuth: true,
+            basicAuthUser: 'admin',
+          },
+        ],
+      }),
+    ),
+  );
+  render(<Dashboard />);
+  const user = userEvent.setup();
+  const enabled = await screen.findByRole('checkbox', { name: 'Enable private.example.com' });
+  await user.click(enabled);
+  await user.click(enabled);
+  expect(screen.queryByText('Unsaved changes')).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Remove private.example.com' }));
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  const confirm = screen.getByRole('alertdialog');
+  expect(confirm.textContent).toContain('Remove service');
+  expect(confirm.textContent).not.toMatch(/public|remove basic authentication/i);
+});
