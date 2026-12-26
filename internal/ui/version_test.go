@@ -1,9 +1,12 @@
 package ui
 
 import (
+	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReleaseComparison(t *testing.T) {
@@ -23,5 +26,39 @@ func TestVersionFileMatchesApplication(t *testing.T) {
 	}
 	if strings.TrimSpace(string(b)) != Version {
 		t.Fatal("VERSION and app version differ")
+	}
+}
+
+func TestVersionLabel(t *testing.T) {
+	for _, tag := range []string{"", "other"} {
+		if got := versionLabel(tag); got != Version+"+source" {
+			t.Errorf("source version with tag %q = %q", tag, got)
+		}
+	}
+	if got := versionLabel(Version); got != Version {
+		t.Errorf("release version = %q", got)
+	}
+}
+
+func TestVersionInfoMatchesBuild(t *testing.T) {
+	// Supply a cached result so this test never needs GitHub.
+	releases.checked = time.Now()
+	releases.latest = "v999.0.0"
+	defer func() { releases.checked, releases.latest = time.Time{}, "" }()
+	w := httptest.NewRecorder()
+	VersionInfo(w, httptest.NewRequest("GET", "/api/version", nil))
+	var result struct {
+		Version         string
+		UpdateAvailable bool
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	want := Version + "+source"
+	if releaseTag == Version {
+		want = Version
+	}
+	if result.Version != want || !result.UpdateAvailable {
+		t.Fatalf("version response = %+v, want %s with update", result, want)
 	}
 }

@@ -14,6 +14,17 @@ import (
 const Version = "v0.2.3"
 const Repository = "https://github.com/wanderson9/ts-egress"
 
+// The release workflow supplies the verified tag for both binaries and images.
+// Source checkouts may already contain changes beyond the last published tag.
+var releaseTag string
+
+func versionLabel(tag string) string {
+	if tag == Version {
+		return Version
+	}
+	return Version + "+source"
+}
+
 var releases = struct {
 	sync.Mutex
 	checked  time.Time
@@ -32,7 +43,7 @@ func VersionInfo(w http.ResponseWriter, r *http.Request) {
 	releases.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(map[string]any{"version": Version, "latest": latest, "updateAvailable": newerRelease(latest, Version), "releasesURL": Repository + "/releases"})
+	json.NewEncoder(w).Encode(map[string]any{"version": versionLabel(releaseTag), "latest": latest, "updateAvailable": newerRelease(latest, Version), "releasesURL": Repository + "/releases"})
 }
 
 func checkRelease() {

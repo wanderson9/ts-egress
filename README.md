@@ -1,186 +1,123 @@
 # ts-egress
 
-A self-hosted reverse proxy that publishes HTTP and HTTPS services from your Tailscale network on public domains. Includes automatic Let's Encrypt certificates, a private administration dashboard, backend health checks, and client traffic statistics.
+Publish selected HTTP services from a Tailscale network through a single Docker container or Linux binary. The gateway runs its own userspace Tailscale node. It needs a publicly reachable host and DNS records for the domains you serve.
 
-Runs as a single container or standalone binary. No host Tailscale installation, privileged container, or configuration files required.
+**Visitors do not need Tailscale.** They reach each enabled service with the gateway's network permissions. Require application authentication or enable per-service Basic authentication for private content. The gateway provides neither an outbound tunnel to a hosted edge nor volumetric DDoS protection.
 
-## Before upgrading from v0.2.3 to this source build
+## Before upgrading from v0.2.3
 
-**Existing routes require a one-time device selection.** Older versions saved a name or IP without a device ID. Those routes stay blocked, even if marked enabled. In Services, edit each route, verify the expected device against the Tailscale admin console, select it, and save changes. Plan for downtime. Keep a stopped, complete backup for rollback.
+These instructions cover the source tree. The published `v0.2.3` image in [compose.release.yaml](compose.release.yaml) predates the device checks and setup-token file. Build [compose.yaml](compose.yaml) to use the changes described here. The dashboard adds `+source` to the version for local builds.
 
-The first successful connection binds this configuration to its stable tailnet ID. Upgrade while enrolled in the intended network. Sign back in to that network after key expiry. A replacement device with the same name or IP needs a new selection. A node key change that preserves the device ID and address or configured name needs no route edit. Devices shared across networks are excluded. If the control server does not provide stable tailnet and device IDs, routing stays blocked.
+1. Plan for downtime. Check that the gateway belongs to the intended tailnet. The first successful connection records its stable ID. Stop the gateway and [back up all state](#backup-and-recovery) before upgrading. Keep public ports closed during migration.
+2. Keep the gateway unshared, restrict dashboard access in Tailscale policy and review the administrator list. Older versions can admit outside users through a shared gateway when open access is enabled.
+3. Build and start the new version. **Verify and reselect each existing backend.** In Services, choose Edit, verify the host against Tailscale's device list, select it, then save changes. Older routes have no device ID and remain blocked even when marked enabled. Shared devices are ineligible. A control server that omits stable IDs cannot safely support these routes.
+4. Review the enabled services and their authentication settings before reopening public ports. Test each public domain from an outside network.
 
-## Supported architectures
+For upgrades from before v0.2.2, check the empty-allowlist behavior below. Existing Basic passwords continue to work. Replace short passwords, and use `X-Forwarded-For` for client addresses.
 
-| Architecture | Container | Linux binary |
-| :--- | :---: | :---: |
-| x86-64 / amd64 | Yes | Yes |
-| arm64 | Yes | Yes |
+## Run with Docker Compose
 
-## Usage
-
-### Docker Compose
-
-Save as `compose.yaml`:
-
-```yaml
-services:
-  ts-egress:
-    image: ghcr.io/wanderson9/ts-egress:v0.2.3
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8080:8080"
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ts-egress-data:/data
-    cap_drop:
-      - ALL
-    cap_add:
-      - NET_BIND_SERVICE
-    security_opt:
-      - no-new-privileges:true
-    read_only: true
-    tmpfs:
-      - /tmp
-    sysctls:
-      net.ipv4.ip_unprivileged_port_start: "0"
-
-volumes:
-  ts-egress-data:
-```
-
-Start the container:
+From the checkout, use Docker Engine 28 or later with the Compose plugin. [Older Docker releases can expose localhost ports to nearby hosts](https://docs.docker.com/engine/network/port-publishing/).
 
 ```sh
-docker compose up -d
+docker compose up -d --build
+docker compose exec ts-egress cat /data/setup-token
 ```
 
-### Ports and storage
+| Host port or volume | Purpose |
+| --- | --- |
+| `127.0.0.1:8080` | Setup, local password changes and Tailscale reauthentication |
+| `80/tcp` | Public HTTP redirects and ACME validation |
+| `443/tcp` | Public HTTPS services |
+| `/data` | Private persistent state, owned by UID and GID 10001 |
 
-| Mapping | Purpose |
-| :--- | :--- |
-| `127.0.0.1:8080:8080` | Local setup and recovery console |
-| `80:80/tcp` | HTTP redirects and certificate validation |
-| `443:443/tcp` | Public HTTPS services |
-| `/data` | Persistent settings, routes, Tailscale identity, certificates, and IP blocks |
+Keep port 8080 on host loopback. Docker listens on all interfaces **inside** the container. Do not use host networking, join the gateway bridge with untrusted containers, or publish the console through another proxy. Use a trusted browser and host. For remote setup, run `ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@host`.
 
-Keep `/data` persistent and backed up. The container runs as UID/GID `10001:10001`; bind-mounted storage must be writable by that user. Run exactly one instance against a state directory/volume: source builds take an exclusive directory lock. Use a dedicated local volume that supports file locking, without symlinks or hard links. Stop the service before taking a consistent backup; restore the complete state directory (including Tailscale identity and certificate data) while stopped, then restart. Treat backups as secrets.
+### Setup
 
-## Application setup
+1. Open [the local console](http://127.0.0.1:8080), enter the token and create a unique 12–72 byte local password. The token changes on each unclaimed start and is removed after setup. The older v0.2.3 release printed it in container logs. Treat those logs as sensitive.
+2. Set a gateway name, administrator logins and the initial ACME contact. Read and accept the certificate terms. The contact cannot be edited here after connection starts. Update an existing account with the certificate authority.
+3. Enable MagicDNS and [HTTPS certificates](https://tailscale.com/docs/how-to/set-up-https-certificates) in Tailscale. Choose a non-sensitive machine name. Issued certificate names appear in public Certificate Transparency logs. Follow the private sign-in link and verify the intended network.
+4. On an authorized Tailscale device, open the gateway's private HTTPS dashboard. Add a public domain, device, port and upstream protocol. For HTTPS backends, the certificate must be trusted and match the upstream hostname. Review authentication before saving.
+5. Point public DNS at the gateway host and allow inbound TCP 80 and 443. Test each domain from outside the tailnet. Remove unusable IPv6 records. Confirm an unauthenticated request to a protected service is rejected.
 
-1. For a source build, read the one-time setup token with `docker compose exec ts-egress cat /data/setup-token` (native default `./data/setup-token`). The token changes on each unclaimed start and is removed after setup. **Released v0.2.3** prints its token in `docker compose logs ts-egress` instead.
-2. Open **http://localhost:8080**, enter the token, and create an administrator password.
-3. Set the gateway name and certificate contact email.
-4. Connect to Tailscale using the authorization link. The account that authorizes the gateway becomes its administrator; add others in Settings. Enable MagicDNS and HTTPS certificates in your tailnet's DNS settings.
-5. Open the private dashboard and add a service: public domain, tailnet device, port, and HTTP or HTTPS backend.
-6. Point the domain's public DNS records at the gateway host and allow inbound TCP ports **80** and **443**.
+## Tailnet access policy
 
-For a remote host, forward the local console over SSH:
+Give the gateway a dedicated tag. Allow only designated administrators to reach the dashboard on the gateway's **Tailscale** TCP port 443. Restrict outgoing access from the tag to the exact backend ports needed. The public and tailnet HTTPS listeners use separate network stacks.
 
-```sh
-ssh -L 8080:127.0.0.1:8080 user@host
-```
-
-After enrollment, administration is available at the gateway's private Tailscale HTTPS address. The local console remains available for password changes and reconnection. Tailnet access policies must permit the gateway to reach your backend services.
-
-The ACME email is used for initial account registration and is locked once connection setup begins. It does not update an existing Let's Encrypt account contact; update existing account contacts with the certificate authority rather than deleting certificate or account state.
-
-> **Keep port 8080 bound to host loopback** exactly as shown. The container listens on all interfaces internally, so publishing `8080:8080`, using host networking, or allowing untrusted containers on the same network can expose first-run setup and administrator recovery. Do not proxy this listener through a public reverse proxy. The setup token stops someone who reaches an unclaimed listener from claiming it without access to the token, but a published listener still exposes administrator sign-in to password guessing. Use the SSH tunnel above for remote administration.
-
-### Tailnet access policy
-
-Use a dedicated tag for the gateway and grant it only the backend ports it must reach. For example, adapt this fragment to your tailnet's ACL/grant policy and actual tagged backend identities and ports:
+Adapt this [grants](https://tailscale.com/docs/features/access-control/grants) example to your existing policy. Review all other grants and ACLs for broader access. Adding narrow grants does not remove an existing allow-all rule.
 
 ```json
 {
-  "tagOwners": { "tag:ts-egress": ["autogroup:admin"] },
+  "groups": { "group:egress-admins": ["admin@example.com"] },
+  "tagOwners": {
+    "tag:ts-egress": ["autogroup:admin"],
+    "tag:app-backend": ["autogroup:admin"]
+  },
   "grants": [
+    { "src": ["group:egress-admins"], "dst": ["tag:ts-egress"], "ip": ["tcp:443"] },
     { "src": ["tag:ts-egress"], "dst": ["tag:app-backend"], "ip": ["tcp:8080"] }
   ]
 }
 ```
 
-Enroll the gateway as `tag:ts-egress`; make backend devices `tag:app-backend` (or use explicit device selectors supported by your policy). Add only the required protocol/ports, and separately allow intended human administrators to reach the gateway's dashboard. The gateway uses its own Tailscale identity for backend connections—not the public visitor's identity or permissions. A visitor can reach any enabled public route, so use app-level authentication for private content.
+Set administrator logins before tagging the gateway. An untagged gateway with no list adopts its authorizing account. A tagged gateway with no list denies everyone unless you explicitly grant open access. Keep an explicit list. Dashboard callers must be untagged users in the same tailnet. Backend devices may be tagged.
 
-Define ownership for your backend tags as well, and remove any existing broad allow-all rule that would override this restriction. A tagged gateway has no owning account, so set administrator login names during setup. An untagged gateway with no administrators adopts the account that authorized it. A tagged gateway with an empty allowlist admits nobody unless open access is explicitly enabled. Source builds restrict open access to untagged users on this tailnet and exclude shared devices from backend selection. In v0.2.3 open access also admits users from other tailnets who can reach a shared gateway. Keep an explicit allowlist and do not share this node.
+The owner is bound to its Tailscale user ID at adoption. Other named logins bind on their first verified access. Remove departing administrators promptly. To authorize a replacement account, remove and save the old entry before adding its replacement, or use offline recovery with an explicit replacement list.
 
-Named administrators in source builds must match both their login name and the Tailscale user ID recorded on first verified access. The default owner is bound during enrollment. Restrict dashboard access in Tailscale policy before adding names. Remove departing users promptly. If an account is replaced, remove and save the old entry before adding the replacement, or use offline recovery with an explicit replacement list. Resetting only the local password preserves those bindings.
+## Operation
 
-### Upgrading to v0.2.2 or later
-
-- **Administrators.** An empty allowlist no longer admits everyone. An untagged gateway adopts the account that authorized it as administrator, so a single-user install needs no action. On a shared tailnet, that account should add other administrators in Settings. A tagged gateway denies everyone until administrators are set, so add them before upgrading, or use `-recover-admin -recover-admins` as described under [Backup and recovery](#backup-and-recovery).
-- **Basic authentication passwords.** New passwords must be at least 12 bytes. Stored passwords keep working.
-- **Client address headers.** The gateway now removes client-supplied `X-Real-IP`, `True-Client-IP`, `CF-Connecting-IP`, and similar headers, including spellings with underscores. Backends should read the client address from `X-Forwarded-For`.
-- **Short upstream names.** An upstream that uses a short device name now fails if several peers share it. Use the full MagicDNS name.
-
-## Features
-
-- Automatic public TLS certificates and renewal.
-- HTTP streaming and WebSocket support.
-  Public transfers have a 60-second read/write idle timeout, including stalled upstream response bodies, and a concurrent limit of 32 requests per source (512 gateway-wide, 256 per service). A source is one IPv4 address or one IPv6 /64. WebSocket clients must send traffic or heartbeat pings at least every 60 seconds; active streams have no total duration limit, but they end when their service is changed, disabled, or removed. Shared NAT clients share the source limit.
-- Separate Tailscale host, backend HTTP, and certificate status.
-  Backend checks use the public Host header. Certificate metadata refreshes within five seconds; status does not verify public DNS or external reachability.
-- Rolling 24-hour client traffic statistics, sorted by total bandwidth. Statistics reset on restart.
-- Optional country lookups through ipwho.is; enabling this discloses selected public client IPs to that provider.
-- Persistent, gateway-wide blocking of IP addresses and CIDR ranges. Blocks affect new proxy requests, not existing streams, and use the direct connection source IP. Docker's userland proxy can present IPv6 clients as the Docker gateway address; if clients show that address, limits and blocks apply to all of them together, so enable IPv6 on the container network.
-
-The gateway makes outbound connections to Tailscale, Let's Encrypt/ACME, configured peer backends, GitHub for cached release-version checks when the UI requests version information, and (only when country lookup is enabled) ipwho.is. Its public endpoints are intended to be reachable from the internet: configured routes are public unless protected by Basic authentication or the backend itself. This is a single-instance reverse proxy, not a WAF, DDoS mitigation service, or high-availability deployment. Keep the image and standalone binary updated, verify release checksums, and review release notes before upgrading; back up state before upgrades.
-
-Upstreams must be Tailscale peers; wildcard domains, subnet-route destinations, and raw TCP/UDP proxying are not supported. Optional per-service HTTP Basic authentication is supported over HTTPS. Usernames and passwords are stored as route credentials (passwords are bcrypt-hashed and at least 12 bytes). After 10 failed attempts, a source is blocked from further attempts for up to a minute; clients behind the same NAT share that limit. Basic credentials are reusable secrets, so require HTTPS and avoid reusing passwords. This is a single shared credential per service, not per-user accounts, SSO, MFA, or role-based authorization; it does not replace the backend application's own security controls.
+- **Routing** supports exact domains, HTTP streaming and WebSockets. Use a Tailscale device name or address. Subnet destinations, wildcard domains and raw TCP or UDP forwarding are unsupported. Changing a route's target or credentials, disabling it or removing it ends its streams.
+- **Status** distinguishes route enablement, Tailscale host state, an HTTP `HEAD /` check using the public Host header, and the cached certificate. A 401 or 405 confirms a response. None of these checks verifies public DNS or end-to-end availability.
+- **Authentication** uses one optional shared Basic credential per service over HTTPS. New passwords are 12–72 bytes. The gateway stores bcrypt verifiers and consumes the Basic header. Ten failures limit that source for up to one minute.
+- **Limits** allow 32 concurrent requests per IPv4 address or IPv6 /64, 256 per service and 512 overall. Idle reads and writes time out after 60 seconds. Send WebSocket heartbeats more often than that. Shared NAT clients share limits.
+- **Activity** covers up to 24 hours and resets on restart. IP and CIDR blocks persist across restarts and affect new requests across services. Limits and blocks use the socket source. If Docker presents a common proxy address for IPv6 clients, configure native IPv6 networking before relying on client-level blocks.
+- **Privacy** and key rotation are covered in [SECURITY.md](SECURITY.md). Optional country lookups disclose selected public client IPs to ipwho.is.
 
 ## Backup and recovery
 
-For Compose, stop the only service before copying the volume, and restore it with the service stopped. For example, with Docker's named volume:
+Keep one instance per dedicated local volume. State requires file locking, mode 0700 for directories and 0600 for sensitive files. Do not use symlinks or hard links. Encrypt backups and restrict access. Never start a second gateway from a copy of a live node identity.
+
+Stop the gateway before creating a consistent archive. These commands use the Compose project in the current directory and leave it stopped.
 
 ```sh
-mkdir -m 700 -p ./backup
-chmod 700 ./backup
-sudo chown 10001:10001 ./backup
-docker compose stop ts-egress
-docker compose run --rm --no-deps -T --entrypoint tar -v "$PWD/backup:/backup" ts-egress \
-  -C /data -czf /backup/ts-egress-data.tgz .
-# Restore to the same volume only while ts-egress is stopped:
-docker compose run --rm --no-deps -T --entrypoint sh -v "$PWD/backup:/backup" ts-egress \
-  -c 'cd /data && tar -xzf /backup/ts-egress-data.tgz'
-docker compose start ts-egress
+umask 077
+mkdir -p backup
+archive="backup/ts-egress-$(date -u +%Y%m%dT%H%M%SZ).tgz"
+docker compose stop ts-egress &&
+  docker compose run --rm --no-deps -T --entrypoint tar ts-egress -C /data -czf - . > "$archive" &&
+  tar -tzf "$archive" >/dev/null
 ```
 
-Protect the archive: it contains gateway identity and configuration. To recover the local administrator password from a Docker volume, stop the service and run the same image with the recovery flag (the password is read interactively without being displayed; do not put it on the command line):
+After a routine backup, run `docker compose start ts-egress`. For a source upgrade, run `docker compose up -d --build` with the same project and volume. A previously claimed gateway keeps its password and has no setup token.
+
+Restore a **trusted, complete** archive into an empty volume. Keep the original project stopped. Block public traffic at the host until you have reviewed the restore. Choose a new project name and use it for every later Compose command. The following assumes the supplied named volume and the same source checkout. Review the restored administrators, routes and blocks before allowing public traffic.
 
 ```sh
-docker compose stop ts-egress
-docker compose run --rm --no-deps -it --entrypoint /usr/local/bin/ts-egress ts-egress \
-  -state-dir /data -recover-admin
-docker compose start ts-egress
+archive=backup/your-verified-backup.tgz
+docker compose stop ts-egress &&
+  export COMPOSE_PROJECT_NAME=ts-egress-restored &&
+  docker compose run --rm --no-deps -T --entrypoint sh ts-egress \
+    -ec 'test -z "$(ls -A /data)" && tar -C /data -xzf -' < "$archive" &&
+  docker compose up -d
 ```
 
-For a native install, stop the process and run `./ts-egress -state-dir ./data -recover-admin`; then restart normally. Recovery can optionally replace the Tailscale admin allowlist with `-recover-admins user@example.com` (comma-separated for multiple users), which also turns off open access. Do not use recovery as a way to change account email; it only resets the local password and optionally administrators.
+Change the local password at [the password page](http://127.0.0.1:8080/password). For offline recovery, stop the service and enter a new password at the prompt. Add `-recover-admins admin@example.com` after `-recover-admin` to replace the Tailscale administrator list, clear previous user ID bindings and turn off open access. Omitting it preserves those settings.
+
+```sh
+docker compose stop ts-egress &&
+  docker compose run --rm --no-deps ts-egress -state-dir /data -recover-admin &&
+  docker compose start ts-egress
+```
 
 ## Standalone binary
 
-Download the archive for your architecture from [Releases](https://github.com/wanderson9/ts-egress/releases), verify its SHA-256 checksum and build attestation, and extract it. Releases from v0.2.2 onward can be verified with `gh attestation verify <archive> --repo wanderson9/ts-egress`. The web interface is included.
+Linux amd64 and arm64 builds include the dashboard. Verify [release archives](https://github.com/wanderson9/ts-egress/releases) against SHA256SUMS and the build attestation with `gh attestation verify <archive> --repo wanderson9/ts-egress`. Match the instructions to your release.
 
-```sh
-./ts-egress -state-dir ./data
-```
+Run `./ts-egress -state-dir ./data` with a dedicated unprivileged account and permission to bind ports 80 and 443. Setup defaults to `127.0.0.1:8080`. Read `./data/setup-token` on first run. Use `./ts-egress -help` for listener options. For password recovery, stop the process and run `./ts-egress -state-dir ./data -recover-admin`.
 
-Native defaults: setup on `127.0.0.1:8080`, public HTTP on `:80`, and HTTPS on `:443`. Binding low ports requires appropriate host permissions. Run `./ts-egress -help` for listener and recovery options.
+## Development and support
 
-## Support
+Use Go 1.27.5 or later and Node.js 24. Run `make build` for a native build, `make check` for local tests, and `make smoke` for isolated Docker startup, authentication, backup and recovery tests. The tagged Go suite runs two userspace Tailscale nodes against a local test control server with no enrollment credentials. See the [security review and pre-release checks](docs/security-review.md).
 
-View container logs:
-
-```sh
-docker compose logs -f ts-egress
-```
-
-Report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md). Report other problems through [GitHub Issues](https://github.com/wanderson9/ts-egress/issues). Include the application version, deployment method, and relevant logs with credentials and authorization URLs removed.
-
-## Building locally
-
-```sh
-docker compose up -d --build
-```
-
-For native development, install Go 1.27.5+ and Node.js 24, then run `make build`. Run `make check` for the test suite.
+[Report security problems privately](SECURITY.md). For other [issues](https://github.com/wanderson9/ts-egress/issues), include the commit or version, platform, deployment method, expected behavior and a minimal sanitized example. Never post raw logs, login links, state files or credentials.

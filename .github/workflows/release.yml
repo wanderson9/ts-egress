@@ -27,6 +27,8 @@ jobs:
         run: |
           test "$GITHUB_REF_TYPE" = tag
           test "$GITHUB_REF_NAME" = "$(cat VERSION)"
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          test "$(docker compose -f compose.release.yaml config --images)" = "ghcr.io/wanderson9/ts-egress:${GITHUB_REF_NAME}"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
@@ -52,7 +54,7 @@ jobs:
         run: make smoke
       - name: Scan release candidate container before publishing
         run: |
-          docker build -t ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
+          docker build --build-arg RELEASE_TAG="$GITHUB_REF_NAME" -t ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
           docker image save ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} > "$RUNNER_TEMP/ts-egress.tar"
           docker run --rm --cap-drop ALL --security-opt no-new-privileges \
             --mount "type=bind,src=$RUNNER_TEMP/ts-egress.tar,dst=/input/image.tar,readonly" \
@@ -92,8 +94,8 @@ jobs:
         run: |
           mkdir -p release
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o ts-egress ./cmd/ts-egress
-            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md LICENSE VERSION
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w -X ts-egress/internal/ui.releaseTag=$GITHUB_REF_NAME" -o ts-egress ./cmd/ts-egress
+            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md docs/security-review.md compose.release.yaml LICENSE VERSION
           done
           cd release
           sha256sum *.tar.gz > SHA256SUMS
@@ -132,6 +134,7 @@ jobs:
         with:
           context: .
           push: true
+          build-args: RELEASE_TAG=${{ github.ref_name }}
           platforms: linux/amd64,linux/arm64
           tags: ghcr.io/wanderson9/ts-egress:${{ github.ref_name }}
           labels: |

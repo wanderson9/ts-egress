@@ -14,7 +14,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=frontend /src/internal/ui/dist ./internal/ui/dist
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w" -o /ts-egress ./cmd/ts-egress
+ARG RELEASE_TAG
+# Limit compiler memory on small Docker hosts. These settings apply only to
+# the build stage and can be overridden with --build-arg on larger builders.
+ARG GOFLAGS=-p=1
+ARG GOMEMLIMIT=512MiB
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w -X ts-egress/internal/ui.releaseTag=$RELEASE_TAG" -o /ts-egress ./cmd/ts-egress
 
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 RUN apk upgrade --no-cache && apk add --no-cache ca-certificates && addgroup -g 10001 egress && adduser -D -u 10001 -G egress egress && mkdir -m 0700 /data && chown egress:egress /data
