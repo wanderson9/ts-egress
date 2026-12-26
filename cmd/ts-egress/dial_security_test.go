@@ -19,6 +19,10 @@ type testPeerConn struct{ net.Conn }
 
 func (testPeerConn) LocalAddr() net.Addr { return &net.TCPAddr{IP: net.ParseIP("100.100.1.1")} }
 
+func (testPeerConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("100.100.1.2"), Port: 8080}
+}
+
 type recordingDialNode struct {
 	readyNode
 	addresses []string
@@ -120,12 +124,19 @@ func TestPeerConnectionRetirement(t *testing.T) {
 	dial := func(epoch uint64, ok bool) {
 		a, b := net.Pipe()
 		t.Cleanup(func() { b.Close() })
-		_, err := rt.track(testPeerConn{a}, st, epoch, "device", ip)
+		_, err := rt.track(testPeerConn{a}, st, epoch, "device", netip.MustParseAddrPort(ip+":8080"))
 		if (err == nil) != ok {
 			t.Fatalf("epoch %d: %v", epoch, err)
 		}
 	}
 	dial(0, true)
+	for _, addr := range []string{"100.100.1.2:4444", "100.100.1.3:8080"} {
+		a, b := net.Pipe()
+		t.Cleanup(func() { b.Close() })
+		if _, err := rt.track(testPeerConn{a}, st, 0, "device", netip.MustParseAddrPort(addr)); err == nil {
+			t.Fatal("unexpected socket endpoint accepted", addr)
+		}
+	}
 	rt.retireConnections([]setup.Peer{{ID: "device", IPs: []string{ip}}})
 	if len(rt.conns) != 1 {
 		t.Fatal("closed unchanged peer")

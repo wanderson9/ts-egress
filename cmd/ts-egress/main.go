@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -50,7 +51,6 @@ type runtime struct {
 	status        setup.Status
 	starting      bool
 	admin         *http.Server
-	domain        string
 	done          chan struct{}
 	setup         *setup.Server
 	newNode       func() tailnetNode
@@ -103,7 +103,6 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 				rt.status.State = "stopped"
 			}
 			rt.admin = nil
-			rt.domain = ""
 		}
 		rt.mu.Unlock()
 		close(done)
@@ -205,32 +204,9 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		return
 	}
 	identify := func(ctx context.Context, addr string) (string, error) {
-		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		who, err := lc.WhoIs(ctx, addr)
-		if err != nil {
-			return "", err
-		}
-		st, err := lc.StatusWithoutPeers(ctx)
-		if err != nil || !rt.trusted(st) {
-			return "", errors.New("unverified tailnet")
-		}
-		login, err := adminLogin(rt.store.Get(), st.CurrentTailnet.MagicDNSSuffix, who.Node, who.UserProfile)
-		if err != nil {
-			return "", err
-		}
-		return login, rt.store.AuthorizeAdmin(login, int64(who.UserProfile.ID))
+		return rt.identifyAdmin(ctx, lc, addr)
 	}
-	currentHost := func() (string, string) {
-		ctx, cancel := context.WithTimeout(attemptCtx, 3*time.Second)
-		defer cancel()
-		st, err := lc.StatusWithoutPeers(ctx)
-		if err != nil || !rt.trusted(st) || !st.CurrentTailnet.MagicDNSEnabled || len(st.CertDomains) == 0 {
-			return "", ""
-		}
-		d := st.CertDomains[0]
-		return d, "https://" + d
-	}
+	currentHost := func() (string, string) { return rt.adminHost(attemptCtx, lc) }
 	admin := server(rt.gateway.AdminWithHost(filepath.Join(rt.stateDir, "routes.json"), currentHost, identify, rt.setup.Tailnet()))
 	admin.ReadTimeout = 15 * time.Second
 	admin.WriteTimeout = 30 * time.Second
@@ -241,7 +217,6 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 	}
 	rt.mu.Lock()
 	rt.admin = admin
-	rt.domain = domain
 	rt.mu.Unlock()
 	slog.Info("tailnet dashboard ready", "url", "https://"+domain)
 	served := make(chan error, 1)
@@ -331,7 +306,6 @@ func (rt *runtime) Logout(ctx context.Context) (logoutErr error) {
 	rt.status.AuthURL = ""
 	rt.status.AdminURL = ""
 	rt.status.Error = ""
-	rt.domain = ""
 	rt.mu.Unlock()
 	// Request a fresh authorization URL now so the local console can offer a
 	// single-click sign-in instead of requiring a second request.
@@ -393,11 +367,6 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 	if listening && v.MagicDNS && v.HTTPS {
 		d := st.CertDomains[0]
 		v.AdminURL = "https://" + d
-		rt.mu.Lock()
-		if rt.ts == ts && rt.admin != nil {
-			rt.domain = d
-		}
-		rt.mu.Unlock()
 	}
 	for _, p := range st.Peer {
 		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) {
@@ -445,7 +414,11 @@ func (rt *runtime) dialPeer(ctx context.Context, id, network, address string) (n
 	if err != nil {
 		return nil, err
 	}
-	conn, err := ts.Dial(ctx, network, net.JoinHostPort(ip, port))
+	dst, err := netip.ParseAddrPort(net.JoinHostPort(ip, port))
+	if err != nil || dst.Port() == 0 || network != "tcp" {
+		return nil, errors.New("invalid Tailscale TCP destination")
+	}
+	conn, err := ts.Dial(ctx, network, dst.String())
 	if err != nil {
 		return nil, err
 	}
@@ -454,7 +427,7 @@ func (rt *runtime) dialPeer(ctx context.Context, id, network, address string) (n
 		conn.Close()
 		return nil, err
 	}
-	return rt.track(conn, st, epoch, id, ip)
+	return rt.track(conn, st, epoch, id, dst)
 }
 
 // ownerLogin returns the account that authorized this node. A tagged node belongs

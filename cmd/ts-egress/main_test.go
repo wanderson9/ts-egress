@@ -352,21 +352,15 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		ts:      &readyNode{failingNode{&starts, &closes}, lc},
 		gateway: g,
 		admin:   &http.Server{},
-		domain:  "old.tail.ts.net",
 		status:  setup.Status{State: "connected", AdminURL: "https://old.tail.ts.net"},
 	}
-	currentHost := func() (string, string) {
-		rt.mu.RLock()
-		d := rt.domain
-		rt.mu.RUnlock()
-		if d == "" {
-			return "", ""
-		}
-		return d, "https://" + d
-	}
+	currentHost := func() (string, string) { return rt.adminHost(t.Context(), lc) }
 	h := g.AdminWithHost("unused", currentHost, func(context.Context, string) (string, error) { return "admin@example.com", nil }, nil)
 	if err := rt.Logout(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if host, origin := currentHost(); host != "" || origin != "" {
+		t.Fatal("host still accepted after logout")
 	}
 	if st := rt.Status(context.Background()); st.AdminURL != "" {
 		t.Fatalf("stale AdminURL after logout: %q", st.AdminURL)
@@ -376,6 +370,9 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		CertDomains:    []string{"new.tail.ts.net"},
 		CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSEnabled: true},
 	})
+	if host, _ := currentHost(); host != "new.tail.ts.net" {
+		t.Fatal("host not updated until status poll")
+	}
 	if st := rt.Status(context.Background()); st.AdminURL != "https://new.tail.ts.net" {
 		t.Fatalf("AdminURL not refreshed: %q", st.AdminURL)
 	}

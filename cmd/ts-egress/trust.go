@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/netip"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
@@ -40,6 +42,47 @@ func eligiblePeer(p *ipnstate.PeerStatus, suffix string) bool {
 
 func peerIP(ip netip.Addr) bool {
 	return ip.Zone() == "" && tsaddr.IsTailscaleIP(ip) && ip != tsaddr.TailscaleServiceIP() && ip != tsaddr.TailscaleServiceIPv6() && !tsaddr.TailscaleViaRange().Contains(ip)
+}
+
+func (rt *runtime) adminHost(ctx context.Context, lc *local.Client) (string, string) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	st, err := lc.StatusWithoutPeers(ctx)
+	if err != nil || !rt.trusted(st) || !st.CurrentTailnet.MagicDNSEnabled || len(st.CertDomains) == 0 {
+		return "", ""
+	}
+	d := st.CertDomains[0]
+	return d, "https://" + d
+}
+
+// Recheck the peer in the current network map as well as looking up the
+// socket's owner. Do not accept a stale WhoIs response across reauthorization.
+func (rt *runtime) identifyAdmin(ctx context.Context, lc *local.Client, addr string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	src, err := netip.ParseAddrPort(addr)
+	if err != nil || !peerIP(src.Addr()) {
+		return "", errors.New("Tailscale peer required")
+	}
+	who, err := lc.WhoIs(ctx, addr)
+	if err != nil || who == nil || who.Node == nil {
+		return "", errors.New("cannot verify Tailscale user")
+	}
+	st, err := lc.Status(ctx)
+	if err != nil || !rt.trusted(st) {
+		return "", errors.New("unverified tailnet")
+	}
+	p := st.Peer[who.Node.Key]
+	suffix := st.CurrentTailnet.MagicDNSSuffix
+	if !eligiblePeer(p, suffix) || p.ID != who.Node.StableID || p.UserID != who.Node.User ||
+		!slices.Contains(p.TailscaleIPs, src.Addr()) || (p.Tags != nil && p.Tags.Len() > 0) {
+		return "", errors.New("unverified Tailscale device")
+	}
+	login, err := adminLogin(rt.store.Get(), suffix, who.Node, who.UserProfile)
+	if err != nil {
+		return "", err
+	}
+	return login, rt.store.AuthorizeAdmin(login, int64(who.UserProfile.ID))
 }
 
 func adminLogin(settings setup.Settings, suffix string, node *tailcfg.Node, profile *tailcfg.UserProfile) (string, error) {
@@ -96,14 +139,17 @@ func (rt *runtime) retireConnections(peers []setup.Peer) {
 
 // Verify the socket is sourced from tsnet and the destination still belongs
 // to the selected device after Dial, before sending HTTP or TLS bytes.
-func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id, ip string) (net.Conn, error) {
+func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id string, dst netip.AddrPort) (net.Conn, error) {
 	local, ok := conn.LocalAddr().(*net.TCPAddr)
-	if !ok || !rt.trusted(st) || !slices.Contains(st.TailscaleIPs, local.AddrPort().Addr().Unmap()) {
+	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
+	_, hostSocket := conn.(*net.TCPConn)
+	if hostSocket || !ok || !remoteOK || remote.AddrPort().Addr().Unmap() != dst.Addr() || remote.AddrPort().Port() != dst.Port() ||
+		!rt.trusted(st) || !slices.Contains(st.TailscaleIPs, local.AddrPort().Addr().Unmap()) {
 		conn.Close()
 		return nil, errors.New("cannot verify Tailscale connection")
 	}
 	for _, p := range st.Peer {
-		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id || !slices.Contains(p.TailscaleIPs, netip.MustParseAddr(ip)) {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id || !slices.Contains(p.TailscaleIPs, dst.Addr()) {
 			continue
 		}
 		rt.mu.Lock()
@@ -111,7 +157,7 @@ func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id, i
 			rt.mu.Unlock()
 			break
 		}
-		c := &peerConn{Conn: conn, rt: rt, id: id, ip: ip}
+		c := &peerConn{Conn: conn, rt: rt, id: id, ip: dst.Addr().String()}
 		if rt.conns == nil {
 			rt.conns = map[*peerConn]bool{}
 		}
