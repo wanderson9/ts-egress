@@ -380,6 +380,26 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 	}
 	return v
 }
+func peerHealth(st setup.Status) map[string]gateway.PeerHealth {
+	if st.State != "connected" {
+		return nil
+	}
+	peers := map[string]gateway.PeerHealth{}
+	for _, p := range st.Peers {
+		state := "Offline"
+		if p.Online {
+			state = "Online"
+		}
+		v := gateway.PeerHealth{ID: p.ID, State: state, Detail: "Tailscale device status"}
+		peers[p.Name] = v
+		peers[strings.Split(p.Name, ".")[0]] = v
+		for _, ip := range p.IPs {
+			peers[ip] = v
+		}
+	}
+	return peers
+}
+
 func (rt *runtime) dialPeer(ctx context.Context, id, network, address string) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -526,6 +546,7 @@ func run() error {
 	go g.MonitorBackends(ctx)
 	g.Connection = func(ctx context.Context) map[string]any {
 		st := rt.Status(ctx)
+		g.Health.SetPeers(peerHealth(st))
 		return map[string]any{"configured": store.Get().Connect, "needsLogin": st.AuthURL != "" || st.State == "needs-login", "state": st.State}
 	}
 	go func() {
@@ -538,20 +559,7 @@ func run() error {
 			case <-tick.C:
 				st := rt.Status(ctx)
 				rt.retireConnections(st.Peers)
-				peers := map[string]gateway.PeerHealth{}
-				for _, p := range st.Peers {
-					state := "Offline"
-					if p.Online {
-						state = "Online"
-					}
-					v := gateway.PeerHealth{ID: p.ID, State: state, Detail: "Tailscale host status; service availability is not probed"}
-					peers[p.Name] = v
-					peers[strings.Split(p.Name, ".")[0]] = v
-					for _, ip := range p.IPs {
-						peers[ip] = v
-					}
-				}
-				g.Health.SetPeers(peers)
+				g.Health.SetPeers(peerHealth(st))
 			}
 		}
 	}()

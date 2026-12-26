@@ -114,13 +114,13 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 			routes[i].BasicAuthPassword = ""
 			routes[i].BasicAuth = routes[i].BasicAuthUser != ""
 		}
-		health := map[string]ServiceHealth{}
-		if g.Health != nil {
-			health = g.Health.Snapshot(routes)
-		}
 		connection := map[string]any{}
 		if g.Connection != nil {
 			connection = g.Connection(r.Context())
+		}
+		health := map[string]ServiceHealth{}
+		if g.Health != nil {
+			health = g.Health.Snapshot(routes)
 		}
 		w.Header().Set("ETag", `"`+strconv.FormatUint(revision, 10)+`"`)
 		json.NewEncoder(w).Encode(map[string]any{"routes": routes, "revision": revision, "requests": g.Requests.Load(), "failures": g.Failures.Load(), "sites": g.Activity.Summaries(), "health": health, "connection": connection})

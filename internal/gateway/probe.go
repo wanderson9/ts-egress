@@ -42,10 +42,12 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 		go func() {
 			defer func() { done <- struct{}{} }()
 			for route := range jobs {
-				if ctx.Err() != nil {
+				state := snapshot.state[route.Domain]
+				if ctx.Err() != nil || state.ctx.Err() != nil {
 					continue
 				}
 				probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				stop := context.AfterFunc(state.ctx, cancel)
 				req, err := http.NewRequestWithContext(probeCtx, http.MethodHead, route.Upstream, nil)
 				v := BackendHealth{State: "Offline"}
 				if err == nil {
@@ -70,11 +72,12 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 				if err != nil {
 					v.Detail = err.Error()
 				}
+				stop()
 				cancel()
 				v.Checked = time.Now()
 				if ctx.Err() == nil && g.Health != nil {
 					g.Health.mu.Lock()
-					if g.live.Load().state[route.Domain] == snapshot.state[route.Domain] && g.Health.upstreams[route.Domain] == route.Upstream {
+					if g.live.Load().state[route.Domain] == state && g.Health.matches(route) {
 						s := g.Health.services[route.Domain]
 						s.Backend = v
 						g.Health.services[route.Domain] = s

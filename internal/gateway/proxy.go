@@ -230,7 +230,8 @@ func (g *Gateway) replace(routes []Route) {
 			t.pools[r.PeerID] = pool
 		}
 		target, _ := url.Parse(r.Upstream)
-		domain := r.Domain
+		route := r
+		domain := route.Domain
 		var proxy http.Handler = &httputil.ReverseProxy{
 			Transport: upstreamTimeoutTransport{base: upstreamTransport{pool.normal, pool.upgrade}, timeout: g.upstreamBodyTimeout}, BufferPool: &g.buffers,
 			Rewrite: func(p *httputil.ProxyRequest) {
@@ -257,7 +258,7 @@ func (g *Gateway) replace(routes []Route) {
 					if resp.StatusCode >= 500 {
 						detail = resp.Status
 					}
-					g.Health.ResponseForUpstream(domain, target.String(), detail)
+					g.Health.responseForRoute(route, detail)
 				}
 				ip := clientIP(resp.Request)
 				if resp.StatusCode >= 500 {
@@ -275,7 +276,7 @@ func (g *Gateway) replace(routes []Route) {
 						g.Activity.record(domain, ip, Totals{Errors: 1})
 					}
 					if g.Health != nil {
-						g.Health.ResponseForUpstream(domain, target.String(), err.Error())
+						g.Health.responseForRoute(route, err.Error())
 					}
 					slog.Warn("upstream response body failed", "domain", domain, "upstream", target.String(), "status", resp.StatusCode, "error", err)
 				}}
@@ -289,7 +290,7 @@ func (g *Gateway) replace(routes []Route) {
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				g.Failures.Add(1)
 				if g.Health != nil {
-					g.Health.ResponseForUpstream(domain, target.String(), err.Error())
+					g.Health.responseForRoute(route, err.Error())
 				}
 				g.Activity.record(domain, clientIP(r), Totals{Errors: 1})
 				slog.Warn("upstream failed", "domain", r.Host, "error", err)

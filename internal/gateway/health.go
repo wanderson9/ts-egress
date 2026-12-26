@@ -56,7 +56,7 @@ type Health struct {
 type retryJob struct{ cancel context.CancelFunc }
 
 func NewHealth(certDir string) *Health {
-	return &Health{peers: map[string]PeerHealth{}, certificates: map[string]CertificateHealth{}, services: map[string]ServiceHealth{}, certDir: certDir, retries: map[string]time.Time{}, failedAt: map[string]time.Time{}, upstreams: map[string]string{}, retryJobs: map[string]*retryJob{}, issuance: map[string]int{}, generations: map[string]uint64{}, usableCache: map[string]time.Time{}, diskCache: map[string]CertificateHealth{}, cacheRefreshed: map[string]time.Time{}}
+	return &Health{certificates: map[string]CertificateHealth{}, services: map[string]ServiceHealth{}, certDir: certDir, retries: map[string]time.Time{}, failedAt: map[string]time.Time{}, upstreams: map[string]string{}, retryJobs: map[string]*retryJob{}, issuance: map[string]int{}, generations: map[string]uint64{}, usableCache: map[string]time.Time{}, diskCache: map[string]CertificateHealth{}, cacheRefreshed: map[string]time.Time{}}
 }
 
 // Issuance ties a certificate callback to the route lifetime that started it.
@@ -169,7 +169,7 @@ func (h *Health) Reconcile(routes []Route) {
 	enabled := make(map[string]bool, len(routes))
 	for _, route := range routes {
 		previous, exists := h.upstreams[route.Domain]
-		if !exists || previous != route.Upstream {
+		if !exists || previous != route.Upstream || h.peerIDs[route.Domain] != route.PeerID || h.enabled[route.Domain] != route.Enabled {
 			if job := h.retryJobs[route.Domain]; job != nil {
 				job.cancel()
 				delete(h.retryJobs, route.Domain)
@@ -181,9 +181,6 @@ func (h *Health) Reconcile(routes []Route) {
 			delete(h.issuance, route.Domain)
 			delete(h.failedAt, route.Domain)
 			delete(h.retries, route.Domain)
-		}
-		if h.peerIDs[route.Domain] != route.PeerID || h.enabled[route.Domain] != route.Enabled {
-			delete(h.services, route.Domain)
 		}
 		ids[route.Domain] = route.PeerID
 		enabled[route.Domain] = route.Enabled
@@ -319,10 +316,15 @@ func (h *Health) Response(domain string, err string) {
 	v.LastError = err
 	h.services[domain] = v
 }
-func (h *Health) ResponseForUpstream(domain, upstream, err string) {
+func (h *Health) matches(r Route) bool {
+	return h.enabled[r.Domain] && h.upstreams[r.Domain] == r.Upstream && h.peerIDs[r.Domain] == r.PeerID
+}
+
+func (h *Health) responseForRoute(r Route, err string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if current, ok := h.upstreams[domain]; !ok || current != upstream {
+	domain := r.Domain
+	if !h.matches(r) {
 		return
 	}
 	v := h.services[domain]
@@ -419,12 +421,15 @@ func (h *Health) Snapshot(routes []Route) map[string]ServiceHealth {
 						v.Backend = BackendHealth{State: "Unknown"}
 					}
 				}
-			} else if len(h.peers) > 0 {
+			} else if h.peers != nil {
 				v.Host = PeerHealth{State: "Not found"}
 				if r.Enabled {
 					v.Backend = BackendHealth{State: "Unknown"}
 				}
 			}
+		}
+		if r.PeerID != "" && h.peers == nil && !v.Backend.Checked.IsZero() {
+			v.Backend.State = "Stale"
 		}
 		v.Certificate = h.certificates[r.Domain]
 		if cached := h.diskCache[r.Domain]; cached.State != "" {

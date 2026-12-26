@@ -47,7 +47,7 @@ func TestCertificateRefreshDoesNotBlockHealthUpdates(t *testing.T) {
 	done := make(chan struct{})
 	go func() { h.Snapshot([]Route{route}); close(done) }()
 	updated := make(chan struct{})
-	go func() { h.ResponseForUpstream(route.Domain, route.Upstream, "failure"); close(updated) }()
+	go func() { h.responseForRoute(route, "failure"); close(updated) }()
 	select {
 	case <-updated:
 	case <-time.After(time.Second):

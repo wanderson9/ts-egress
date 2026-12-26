@@ -63,7 +63,7 @@ func TestServiceHealth(t *testing.T) {
 	routes := []Route{{Domain: "app.example.com", Upstream: "http://server:3000", Enabled: true}}
 	h.SetPeers(map[string]PeerHealth{"server": {State: "Offline"}})
 	h.Reconcile(routes)
-	h.ResponseForUpstream("app.example.com", "http://server:3000", "connection refused")
+	h.responseForRoute(routes[0], "connection refused")
 	s := h.Snapshot(routes)["app.example.com"]
 	if s.Host.State != "Offline" || s.Certificate.State != "Not issued" {
 		t.Fatal(s)
@@ -95,13 +95,13 @@ func TestServiceHealth(t *testing.T) {
 	if s.LastError != "connection refused" || s.Certificate.State != "Valid" {
 		t.Fatal(s)
 	}
-	h.ResponseForUpstream("app.example.com", "http://server:3000", "old upstream failure")
+	h.responseForRoute(routes[0], "old upstream failure")
 	h.Reconcile([]Route{{Domain: "app.example.com", Upstream: "http://new-server:3000", Enabled: true}})
 	updated := []Route{{Domain: "app.example.com", Upstream: "http://new-server:3000", Enabled: true}}
 	if s := h.Snapshot(updated)["app.example.com"]; s.LastError != "" || !s.LastResponse.IsZero() {
 		t.Fatal("upstream health carried across backend change", s)
 	}
-	h.ResponseForUpstream("app.example.com", "http://server:3000", "late old response")
+	h.responseForRoute(routes[0], "late old response")
 	if s := h.Snapshot(updated)["app.example.com"]; s.LastError != "" {
 		t.Fatal("late old response overwrote current route", s)
 	}
