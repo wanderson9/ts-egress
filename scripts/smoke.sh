@@ -66,6 +66,9 @@ echo "Checking isolated startup and setup token rotation"
 start_smoke "$project" "$name"
 wait_for_console "$name" false
 test "$(docker exec "$name" id -u)" = 10001
+docker exec "$name" test -s /usr/share/doc/ts-egress/LICENSE
+docker exec "$name" grep -qF 'tailscale.com (LICENSE)' /usr/share/doc/ts-egress/THIRD_PARTY_NOTICES.txt
+docker exec "$name" grep -qF 'react (LICENSE)' /usr/share/doc/ts-egress/THIRD_PARTY_NOTICES.txt
 docker exec "$name" grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
 test "$(docker exec "$name" stat -c %a /data)" = 700
 test "$(docker exec "$name" stat -c %a /data/setup-token)" = 600

@@ -1,6 +1,7 @@
+# Use the file from the matching release. Build compose.yaml from a source checkout.
 services:
   ts-egress:
-    image: ghcr.io/wanderson9/ts-egress:v0.2.3
+    image: ghcr.io/wanderson9/ts-egress:v0.3.0
     restart: unless-stopped
     stop_grace_period: 30s
     networks:

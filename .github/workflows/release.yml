@@ -39,9 +39,9 @@ jobs:
       - name: Verify application
         run: |
           go mod verify
-          go vet -tags=ts_omit_logtail ./...
-          go test -tags=ts_omit_logtail -race ./...
-          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail ./...
+          go vet -tags=ts_omit_logtail,ts_omit_webclient ./...
+          go test -tags=ts_omit_logtail,ts_omit_webclient -race ./...
+          go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail,ts_omit_webclient ./...
           cd web
           npm ci
           npm audit --audit-level=high
@@ -49,6 +49,7 @@ jobs:
           npm test
           npm run build
           cd ..
+          node scripts/notices.mjs --check
           test -z "$(git status --porcelain -- internal/ui/dist)"
       - name: Smoke test container runtime
         run: make smoke
@@ -94,8 +95,8 @@ jobs:
         run: |
           mkdir -p release
           for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail -trimpath -ldflags="-s -w -X ts-egress/internal/ui.releaseTag=$GITHUB_REF_NAME" -o ts-egress ./cmd/ts-egress
-            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md docs/security-review.md compose.release.yaml LICENSE VERSION
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail,ts_omit_webclient -trimpath -ldflags="-s -w -X ts-egress/internal/ui.releaseTag=$GITHUB_REF_NAME" -o ts-egress ./cmd/ts-egress
+            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md docs/security-review.md compose.release.yaml LICENSE THIRD_PARTY_NOTICES.txt VERSION
           done
           cd release
           sha256sum *.tar.gz > SHA256SUMS

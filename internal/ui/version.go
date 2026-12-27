@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-const Version = "v0.2.3"
+const Version = "v0.3.0"
 const Repository = "https://github.com/wanderson9/ts-egress"
 
 // The release workflow supplies the verified tag for both binaries and images.

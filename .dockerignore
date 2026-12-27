@@ -3,6 +3,8 @@
 **
 !go.mod
 !go.sum
+!LICENSE
+!THIRD_PARTY_NOTICES.txt
 !cmd/ts-egress/*.go
 !internal/gateway/*.go
 !internal/setup/*.go
