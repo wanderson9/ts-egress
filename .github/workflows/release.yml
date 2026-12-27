@@ -13,12 +13,13 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-# Dependency and project code runs only with a read-only token. Jobs holding write
-# permissions either run no repository code or only build it, and dependency
-# caches are off so that CI runs cannot influence what gets released.
+# Only read-only jobs check out the repository, build or run project code.
+# Release jobs consume the verified artifacts by ID, without a second build.
 jobs:
   verify:
     runs-on: ubuntu-24.04
+    outputs:
+      archives: ${{ steps.archives.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,7 +28,7 @@ jobs:
         run: |
           test "$GITHUB_REF_TYPE" = tag
           test "$GITHUB_REF_NAME" = "$(cat VERSION)"
-          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?$'
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'
           test "$(docker compose -f compose.release.yaml config --images)" = "ghcr.io/wanderson9/ts-egress:${GITHUB_REF_NAME}"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
@@ -36,37 +37,50 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - name: Verify application
+          package-manager-cache: false
+      - name: Verify application and documentation
         run: |
           go mod verify
-          go vet -tags=ts_omit_logtail,ts_omit_webclient ./...
-          go test -tags=ts_omit_logtail,ts_omit_webclient -race ./...
+          make check
           go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail,ts_omit_webclient ./...
-          cd web
-          npm ci
-          npm audit --audit-level=high
-          npm run format:check
-          npm test
-          npm run build
-          cd ..
-          node scripts/notices.mjs --check
-          npm --prefix docs ci --ignore-scripts
+          npm --prefix web audit --audit-level=high
           npm --prefix docs audit --audit-level=high
-          npm --prefix docs run check
           test -z "$(git status --porcelain -- internal/ui/dist)"
       - name: Smoke test container runtime
         run: make smoke
-      - name: Scan release candidate container before publishing
-        run: |
-          docker build --build-arg RELEASE_TAG="$GITHUB_REF_NAME" -t ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
-          docker image save ts-egress:release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} > "$RUNNER_TEMP/ts-egress.tar"
-          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-            --mount "type=bind,src=$RUNNER_TEMP/ts-egress.tar,dst=/input/image.tar,readonly" \
-            aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
-            image --input /input/image.tar --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+      - name: Package Linux binaries and documentation
+        run: sh scripts/package-binaries.sh "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: archives
+        with:
+          name: release-binaries-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+          compression-level: 0
+
+  candidate:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.archive.outputs.artifact-id }}
+      digest: ${{ steps.candidate.outputs.digest }}
+      checksum: ${{ steps.candidate.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/release-image
+        id: candidate
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: archive
+        with:
+          name: release-image-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image.tar
+          if-no-files-found: error
+          compression-level: 0
 
   reserve:
-    needs: verify
+    needs: [verify, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -75,114 +89,103 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Creation is atomic and rejects existing releases (including drafts).
-          # A failed build leaves a draft: investigate before deleting/retrying.
+          # Creation is atomic and rejects existing releases, including drafts.
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$GITHUB_REF_NAME" --notes "Release build in progress."
 
-  binaries:
-    needs: reserve
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Build Linux binaries
-        run: |
-          mkdir -p release
-          for arch in amd64 arm64; do
-            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -tags=ts_omit_logtail,ts_omit_webclient -trimpath -ldflags="-s -w -X ts-egress/internal/ui.releaseTag=$GITHUB_REF_NAME" -o ts-egress ./cmd/ts-egress
-            tar -czf "release/ts-egress-${GITHUB_REF_NAME}-linux-${arch}.tar.gz" ts-egress README.md SECURITY.md docs/security-review.md compose.release.yaml LICENSE THIRD_PARTY_NOTICES.txt VERSION
-          done
-          cd release
-          sha256sum *.tar.gz > SHA256SUMS
-      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: release/*.tar.gz
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-binaries
-          path: release/*
-          if-no-files-found: error
-
   image:
-    needs: reserve
+    needs: [reserve, candidate]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
-    outputs:
-      digest: ${{ steps.build.outputs.digest }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+          artifact-ids: ${{ needs.candidate.outputs.image }}
+          path: candidate
+          merge-multiple: true
+      - name: Verify archive and index before registry login
+        env:
+          EXPECTED_CHECKSUM: ${{ needs.candidate.outputs.checksum }}
+          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          test "$(sha256sum candidate/image.tar | cut -d ' ' -f 1)" = "$EXPECTED_CHECKSUM"
+          skopeo inspect --raw oci-archive:candidate/image.tar > "$RUNNER_TEMP/index.json"
+          test "sha256:$(sha256sum "$RUNNER_TEMP/index.json" | cut -d ' ' -f 1)" = "$EXPECTED_DIGEST"
       - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        id: build
-        with:
-          context: .
-          push: true
-          build-args: RELEASE_TAG=${{ github.ref_name }}
-          platforms: linux/amd64,linux/arm64
-          tags: ghcr.io/wanderson9/ts-egress:${{ github.ref_name }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/wanderson9/ts-egress
-            org.opencontainers.image.version=${{ github.ref_name }}
-            org.opencontainers.image.revision=${{ github.sha }}
+          password: ${{ github.token }}
+      - name: Publish the verified platforms and index
+        env:
+          EXPECTED_DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          skopeo copy --all --preserve-digests --digestfile "$RUNNER_TEMP/digest" \
+            --dest-authfile "${DOCKER_CONFIG:-$HOME/.docker}/config.json" \
+            oci-archive:candidate/image.tar "docker://ghcr.io/wanderson9/ts-egress:$GITHUB_REF_NAME"
+          test "$(cat "$RUNNER_TEMP/digest")" = "$EXPECTED_DIGEST"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ghcr.io/wanderson9/ts-egress
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ needs.candidate.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
+
+  binaries:
+    needs: [reserve, verify]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.archives }}
+          path: release
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*.tar.gz
 
   publish:
-    needs: [binaries, image]
+    needs: [verify, candidate, binaries, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-binaries
+          artifact-ids: ${{ needs.verify.outputs.archives }}
           path: release
+          merge-multiple: true
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE_DIGEST: ${{ needs.image.outputs.digest }}
+          IMAGE_DIGEST: ${{ needs.candidate.outputs.digest }}
         run: |
+          project="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}"
           cat > release-notes.md <<EOF
-          ts-egress ${GITHUB_REF_NAME}
+          [Changes](${project}/CHANGELOG.md) · [Setup](${project}/README.md#quick-start) · [Operations](${project}/docs/operations.md)
 
-          Standalone Linux binaries include the administration UI. Download the archive for your architecture and verify it against SHA256SUMS and its build attestation:
+          **Upgrading from v0.2.3 or earlier requires downtime.** Back up the stopped volume and [verify each device](${project}/README.md#before-upgrading-from-v023) before reopening public ports.
 
-          \`gh attestation verify ts-egress-${GITHUB_REF_NAME}-linux-amd64.tar.gz --repo ${GITHUB_REPOSITORY}\`
+          ## Docker
 
-          Multi-architecture container (Linux amd64 and arm64):
-          \`ghcr.io/wanderson9/ts-egress:${GITHUB_REF_NAME}\`
+          The image supports Linux amd64 and arm64. Use the [Compose file for this version](${project}/compose.release.yaml) or pin the verified index digest.
 
-          Immutable image reference:
           \`ghcr.io/wanderson9/ts-egress@${IMAGE_DIGEST}\`
 
-          Verify the container:
           \`gh attestation verify oci://ghcr.io/wanderson9/ts-egress@${IMAGE_DIGEST} --repo ${GITHUB_REPOSITORY}\`
 
-          See the README for loopback-only setup port publishing, persistent storage, and networking requirements.
+          ## Linux binaries
+
+          Choose the archive for your architecture. Check it against SHA256SUMS and verify its attestation. For amd64, run
+
+          \`gh attestation verify ts-egress-${GITHUB_REF_NAME}-linux-amd64.tar.gz --repo ${GITHUB_REPOSITORY}\`
           EOF
           gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY"
           gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false

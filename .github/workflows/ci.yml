@@ -41,6 +41,8 @@ jobs:
           cd web && npm run format:check && npm test
       - name: Scan Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail,ts_omit_webclient ./...
+      - name: Check both Linux release archives
+        run: sh scripts/package-binaries.sh "$RUNNER_TEMP/release"
 
   container:
     runs-on: ubuntu-24.04
@@ -48,20 +50,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build supplied container
-        run: docker compose build
       - name: Verify Compose configuration
         run: |
           docker compose config --quiet
           docker compose -f compose.release.yaml config --quiet
+          test "$(docker compose -f compose.release.yaml config --images)" = "ghcr.io/wanderson9/ts-egress:$(cat VERSION)"
       - name: Exercise isolated container startup, authentication, restart, and persistence
         run: make smoke
-      - name: Scan built container for HIGH and CRITICAL vulnerabilities
-        run: |
-          docker build -t ts-egress:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} .
-          docker image save ts-egress:ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} > "$RUNNER_TEMP/ts-egress.tar"
-          docker run --rm --cap-drop ALL --security-opt no-new-privileges \
-            --mount "type=bind,src=$RUNNER_TEMP/ts-egress.tar,dst=/input/image.tar,readonly" \
-            aquasec/trivy:0.76.0@sha256:2416d1f74045b57274df1a340eee6b510cacd73c66a6ccb8da092b117eb7d222 \
-            image --input /input/image.tar --scanners vuln --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed
+      - name: Scan and verify both release platforms
+        uses: ./.github/actions/release-image
