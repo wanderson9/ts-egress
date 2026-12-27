@@ -20,7 +20,7 @@ Include a regression test for behavior changes. Commit the generated files in `i
 
 After changing the dashboard, run `make frontend` and `make docs`, then `npm --prefix docs run screenshots`. The capture script opens Chrome with a temporary profile, serves the embedded UI from memory and intercepts requests with sample responses. Set `CHROMIUM_PATH` to use another Chromium executable. Review the desktop and mobile screenshots before committing them.
 
-The diagrams in [docs/images](docs/images) are SVG source. Check both color schemes. Open `docs/index.html` directly in a browser to review the guide offline.
+The diagrams in [docs/images](docs/images) are SVG source. Check both color schemes. Open `docs/index.html` directly in a browser to review the guide. To embed every image in a single file, run `node docs/render.mjs --standalone /tmp/ts-egress.html` after `make docs`.
 
 ## Releases
 

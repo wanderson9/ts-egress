@@ -26,7 +26,9 @@ The gateway accepts traffic directly on your public IP. You supply the bandwidth
 
 ## Quick start
 
-These steps build from source. **Upgrading from v0.2.3?** [Read the migration steps first](#before-upgrading-from-v023). For prebuilt containers and [Linux binaries](docs/operations.md#standalone-binary), use the instructions from the [matching release](https://github.com/wanderson9/ts-egress/releases).
+These steps build from source. The dashboard adds `+source` to the version. For prebuilt containers and [Linux binaries](docs/operations.md#standalone-binary), follow the [matching release](https://github.com/wanderson9/ts-egress/releases).
+
+**The v0.2.3 image predates device checks and the setup-token file.** [Read the migration steps](#before-upgrading-from-v023) before upgrading an existing gateway.
 
 ### 1. Start the gateway
 

@@ -8,6 +8,9 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const read = (path) => readFileSync(join(root, path), 'utf8');
 const repository = 'https://github.com/wanderson9/ts-egress';
 const output = 'docs/index.html';
+const standalone = process.argv[2] === '--standalone';
+if (standalone && !process.argv[3]) throw new Error('Supply an output file after --standalone');
+const revision = standalone && process.env.GITHUB_REF_TYPE === 'tag' ? read('VERSION').trim() : 'main';
 const headings = (title) => title.toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, '').replaceAll(' ', '-');
 const renderer = new Marked({
   renderer: {
@@ -39,9 +42,18 @@ for (const [path, { html }] of pages) {
   }
 }
 
+function imageSource(_, attribute, file, extension) {
+  const type = extension === 'svg' ? 'image/svg+xml' : 'image/png';
+  const path = 'images/' + file;
+  const url = standalone
+    ? 'data:' + type + ';base64,' + readFileSync(join(root, 'docs', path)).toString('base64')
+    : path;
+  return `${attribute}="${url}" data-file="${file}"`;
+}
+
 const body = pages.get('README.md').html
-  .replaceAll(/(src(?:set)?=")docs\/images\//g, '$1images/')
-  .replaceAll(/href="(?!https?:|#)/g, `href="${repository}/blob/main/`);
+  .replaceAll(/(src|srcset)="docs\/images\/([a-z-]+\.(svg|png))"/g, imageSource)
+  .replaceAll(/href="(?!https?:|#)/g, `href="${repository}/blob/${revision}/`);
 const contents = [...body.matchAll(/<h2 id="([^"]+)">([^<]+)<\/h2>/g)]
   .map(([, id, text]) => `      <a href="#${id}">${text}</a>`).join('\n');
 
@@ -69,7 +81,7 @@ ${contents}
     <div>
       <a href="${repository}">GitHub repository</a>
       <a href="${repository}/releases">Releases</a>
-      <a href="${repository}/blob/main/docs/operations.md">Operations guide</a>
+      <a href="${repository}/blob/${revision}/docs/operations.md">Operations guide</a>
     </div>
   </nav>
   <main>
@@ -79,9 +91,12 @@ ${body.trimEnd()}
 </html>
 `;
 
-if (process.argv.includes('--check')) {
+if (standalone) {
+  if (/\bsrc(?:set)?="(?!data:image\/)/.test(page)) throw new Error('Missing embedded image');
+  writeFileSync(process.argv[3], page);
+} else if (process.argv.includes('--check')) {
   if (read(output) !== page) throw new Error('HTML guide is out of date. Run make docs.');
 } else {
   writeFileSync(join(root, output), page);
 }
-console.log('Checked local links in ' + pages.size + ' documents and ' + output + '.');
+console.log('Checked local links in ' + pages.size + ' documents and ' + (standalone ? process.argv[3] : output) + '.');

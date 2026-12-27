@@ -149,7 +149,9 @@ jobs:
           merge-multiple: true
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: release/*.tar.gz
+          subject-path: |
+            release/*.tar.gz
+            release/*.html
 
   publish:
     needs: [verify, candidate, binaries, image]
@@ -170,6 +172,8 @@ jobs:
           project="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}"
           cat > release-notes.md <<EOF
           [Changes](${project}/CHANGELOG.md) · [Setup](${project}/README.md#quick-start) · [Operations](${project}/docs/operations.md)
+
+          Download the [standalone HTML guide](https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/ts-egress-${GITHUB_REF_NAME}.html) to read it offline with the screenshots and diagrams.
 
           **Upgrading from v0.2.3 or earlier requires downtime.** Back up the stopped volume and [verify each device](${project}/README.md#before-upgrading-from-v023) before reopening public ports.
 

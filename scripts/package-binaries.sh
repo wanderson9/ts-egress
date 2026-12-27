@@ -4,7 +4,8 @@ set -eu
 out=${1:?expected an empty directory for release archives}
 tag=$(cat VERSION)
 mkdir -p "$out"
-test -z "$(ls -A "$out")" || { echo "Output directory must be empty" >&2; exit 1; }
+entries=$(ls -A "$out")
+test -z "$entries" || { echo "Output directory must be empty" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 1' HUP INT TERM
@@ -18,6 +19,7 @@ for arch in amd64 arm64; do
         docs/security-review.md docs/index.html docs/operations.md docs/images/*.png docs/images/*.svg \
         compose.release.yaml LICENSE THIRD_PARTY_NOTICES.txt VERSION
 done
+node docs/render.mjs --standalone "$out/ts-egress-$tag.html"
 cd "$out"
-sha256sum ./*.tar.gz > SHA256SUMS
+sha256sum ./*.tar.gz ./*.html > SHA256SUMS
 sha256sum -c SHA256SUMS
