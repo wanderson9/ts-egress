@@ -29,17 +29,22 @@ Priority reflects the consequence of a failure in the intended deployment. It is
 - An upgrade from a locally compiled `fbe509e` binary with temporary credentials and no live enrollment. The original binary saved a named administrator and an enabled, password-protected route. On restart with the new binary, the existing password worked, the original settings and route files were byte-identical, the local route API was denied and the unbound domain stopped redirecting.
 - Clean npm install, audit, formatting, 53 UI tests and reproducible embedded assets. Chrome exercised setup and password rotation against the native server. Dashboard and settings checks used synthetic observations at 320, 375, 900 and 1280 pixels.
 - Linux amd64 and arm64 cross-builds and `govulncheck`. Verified archive contents, source and release version labels, Compose configuration and workflow syntax. Docker startup, file permissions, token replacement, exclusive locking, password recovery, restart and backup restoration on Linux arm64. The Docker build passed in a 2 GB VM after limiting compiler parallelism.
-- Trivy found no High or Critical vulnerabilities in the Linux arm64 test image, including unfixed entries. Gitleaks scanned reachable Git history. Scanner results are time-specific and cannot establish the absence of vulnerabilities or previously published data.
+- Trivy checked the Alpine packages and Go binary in each Linux amd64 and arm64 release candidate image. Neither scan reported High or Critical vulnerabilities, including unfixed entries. Gitleaks scanned reachable Git history. Scanner results are time-specific and cannot establish the absence of vulnerabilities or previously published data.
 
 ## Checks still needed on a staging tailnet
 
 Use a dedicated network, test domain, disposable accounts and non-sensitive services. Complete these before publishing a release containing the changes.
 
-1. Apply the intended [tailnet grants](../README.md#tailnet-access-policy). Confirm the tagged gateway reaches only approved ports. Check that a listed human administrator can use the private dashboard and an unlisted user, a tagged device and an outside share recipient cannot. Revoke any temporary shares.
+1. Apply the intended [tailnet grants](operations.md#tailnet-access-policy). Confirm the tagged gateway reaches only approved ports. Check that a listed human administrator can use the private dashboard and an unlisted user, a tagged device and an outside share recipient cannot. Revoke any temporary shares.
 2. Verify that the hosted control plane supplies stable IDs and the expected WhoIs and MagicDNS fields. Reauthenticate to the original tailnet after key expiry. Confirm a different network cannot inherit the configuration. Check that the administrator list and device bindings survive recovery.
 3. Start from a stopped backup of an older installation. Confirm legacy routes are blocked. Verify and select a backend, test its public hostname, then replace that device while retaining its name. Confirm no traffic reaches the replacement until explicitly selected.
 4. From outside the network, verify the setup port and private dashboard are unreachable. Test public DNS on IPv4 and IPv6, automatic issuance, trusted TLS, HTTP redirects, unauthenticated rejection where required and WebSocket closure on disable or logout. Verify the client IP observed behind the intended Docker network.
-5. Update `VERSION`, the application version in `internal/ui/version.go` and the image in `compose.release.yaml` together. Review the upgrade notes for that release. Run the release workflow on trusted infrastructure for both architectures. Confirm required checks, protected release tags, private vulnerability reporting and build attestations.
+
+## Publishing a release
+
+The source version, application version and Compose image target `v0.3.0`. This does not publish a container or binary. After staging, [review the migration steps](../README.md#before-upgrading-from-v023), finalize the [changelog](../CHANGELOG.md) and verify the required checks on the exact commit you intend to tag.
+
+Before tagging, confirm that the version tag rules, immutable releases, private vulnerability reporting and dependency alerts remain enabled. After the release workflow finishes, check the published index digest, both platforms, archive checksums and attestations.
 
 ## Handling public reports
 

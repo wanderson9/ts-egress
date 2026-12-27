@@ -27,6 +27,11 @@ jobs:
         run: |
           (cd web && npm ci && npm audit --audit-level=high && npm run build)
           test -z "$(git status --porcelain -- internal/ui/dist)" || { echo "Embedded frontend assets are stale; run make frontend"; exit 1; }
+      - name: Check README, HTML and local links
+        run: |
+          npm --prefix docs ci --ignore-scripts
+          npm --prefix docs audit --audit-level=high
+          npm --prefix docs run check
       - name: Verify Go and frontend
         run: |
           node scripts/notices.mjs --check

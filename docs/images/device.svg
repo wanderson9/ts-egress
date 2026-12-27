@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 212" width="880" height="212" role="img" aria-labelledby="title desc">
+  <title id="title">A key renewal and a device replacement</title>
+  <desc id="desc">The route to notes has a saved device ID. If the key renews and the ID stays the same, the selection still applies. A new device with the same name and another ID stays blocked until you select and save it.</desc>
+  <style>
+    text{font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#465b72}
+    .name{font-size:17px;font-weight:650;fill:#1c3046}
+    .code{font:14px ui-monospace,"SFMono-Regular",Consolas,monospace}
+    .bg{fill:#f5f8fb}.node{fill:#fff;stroke:#c4d0dd}.line{fill:none;stroke-width:2;stroke:#7a8fa5}
+    .same{color:#096852}.new{color:#995004}.result{font-weight:650;fill:currentColor}
+    .edge{fill:none;stroke:currentColor;stroke-width:2}
+    @media(prefers-color-scheme:dark){
+      .bg{fill:#111820}.node{fill:#1b2632;stroke:#415166}.line{stroke:#91a2b3}
+      text{fill:#acbbca}.name{fill:#e8eef5}.same{color:#73d0b4}.new{color:#f2bc71}
+    }
+  </style>
+  <rect class="bg" width="880" height="212" rx="8"/>
+  <rect class="node" x="24" y="56" width="205" height="100" rx="6"/>
+  <text class="name" x="44" y="87">Saved route</text>
+  <text class="code" x="44" y="112">notes.example.com</text>
+  <text class="code" x="44" y="134">notes · ID A</text>
+  <path class="line" d="M229 106H254Q264 106 264 96V66Q264 56 274 56H300m-8-6 8 6-8 6M254 106Q264 106 264 116V146Q264 156 274 156H300m-8-6 8 6-8 6"/>
+  <text class="name" x="318" y="50">Node key renews</text>
+  <text class="code" x="318" y="74">notes · ID A</text>
+  <text class="name" x="318" y="150">Another device joins</text>
+  <text class="code" x="318" y="174">notes · ID B</text>
+  <g class="same">
+    <path class="edge" d="M526 56H578m-8-6 8 6-8 6"/>
+    <text class="result" x="600" y="50">Same device</text>
+    <text x="600" y="74">Keep the saved selection.</text>
+  </g>
+  <g class="new">
+    <path class="edge" d="M526 156H577M577 147V165"/>
+    <text class="result" x="600" y="150">Blocked</text>
+    <text x="600" y="174">Verify, select and save the device.</text>
+  </g>
+</svg>

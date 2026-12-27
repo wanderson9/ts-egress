@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 258" width="360" height="258" role="img" aria-labelledby="title desc">
+  <title id="title">Which device gets the request?</title>
+  <desc id="desc">The saved route still points at A after its key renews. A different device B with the same name stays blocked until selected.</desc>
+  <style>
+    text{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#455970}
+    .label{font-size:16px;font-weight:650;fill:#162535}
+    .code{font:13px ui-monospace,"SFMono-Regular",Consolas,monospace}
+    .bg{fill:#f5f8fb}.box{fill:white;stroke:#c4d0dd}.line{fill:none;stroke-width:2;stroke:#7a8fa5}
+    .same{fill:#096852;font-weight:650}.new{fill:#995004;font-weight:650}
+    @media(prefers-color-scheme:dark){
+      .bg{fill:#111820}.box{fill:#1b2632;stroke:#415166}.line{stroke:#91a2b3}
+      text{fill:#acbbca}.label{fill:#e8eef5}.same{fill:#73d0b4}.new{fill:#f2bc71}
+    }
+  </style>
+  <rect class="bg" width="360" height="258" rx="8"/>
+  <rect class="box" x="14" y="14" width="332" height="62" rx="6"/>
+  <text class="label" x="30" y="39">Saved route</text>
+  <text class="code" x="30" y="59">notes.example.com → notes · ID A</text>
+  <path class="line" d="M33 76v125q0 8 8 8h15m-7-6 7 6-7 6M33 116q0 8 8 8h15m-7-6 7 6-7 6"/>
+  <text class="label" x="73" y="109">Node key renews</text>
+  <text class="code" x="73" y="129">notes · ID A</text>
+  <text class="same" x="73" y="150">Same device, no edits needed.</text>
+  <text class="label" x="73" y="194">Another device joins</text>
+  <text class="code" x="73" y="214">notes · ID B</text>
+  <text class="new" x="73" y="235">Blocked until you select and save.</text>
+</svg>

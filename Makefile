@@ -1,5 +1,5 @@
 COMPOSE ?= docker compose
-.PHONY: build frontend test bench check smoke notices
+.PHONY: build frontend test bench check smoke notices docs
 frontend:
 	cd web && npm ci && npm run build
 build: frontend
@@ -15,6 +15,11 @@ check:
 	go test -tags=ts_omit_logtail,ts_omit_webclient -race ./...
 	cd web && npm ci && npm run format:check && npm test && npm run build
 	node scripts/notices.mjs --check
+	npm --prefix docs ci --ignore-scripts
+	npm --prefix docs run check
+docs:
+	npm --prefix docs ci --ignore-scripts
+	npm --prefix docs run build
 notices:
 	cd web && npm ci --ignore-scripts
 	node scripts/notices.mjs

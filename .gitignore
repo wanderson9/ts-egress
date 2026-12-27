@@ -38,3 +38,9 @@ tailscale/
 certs/
 *.key
 *.pem
+
+# Documentation build tool dependencies.
+/docs/node_modules/
+
+# Temporary release image checks.
+/.image-review.*/

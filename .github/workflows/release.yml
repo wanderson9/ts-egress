@@ -50,6 +50,9 @@ jobs:
           npm run build
           cd ..
           node scripts/notices.mjs --check
+          npm --prefix docs ci --ignore-scripts
+          npm --prefix docs audit --audit-level=high
+          npm --prefix docs run check
           test -z "$(git status --porcelain -- internal/ui/dist)"
       - name: Smoke test container runtime
         run: make smoke

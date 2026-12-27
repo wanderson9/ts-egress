@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 186" width="880" height="186" role="img" aria-labelledby="title desc">
+  <title id="title">One request to notes.example.com</title>
+  <desc id="desc">The browser connects over public HTTPS on port 443. The gateway terminates TLS, checks the optional Basic password and sends HTTP over Tailscale to port 8080 on the selected notes device.</desc>
+  <style>
+    text{font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-anchor:middle;fill:#455970}
+    .name{font-size:19px;font-weight:650;fill:#162535}
+    .code{font:14px ui-monospace,"SFMono-Regular",Consolas,monospace}
+    .bg{fill:#f5f8fb}.node{fill:white;stroke:#c4d0dd}.host{fill:#163551;stroke:#163551}
+    .host-name{fill:#fff}.host-detail{fill:#cbe0f3}
+    .public{color:#245d9a}.tail{color:#0c705c}.line{stroke:currentColor;stroke-width:2;fill:none}
+    .path{font-weight:600;fill:currentColor}
+    @media(prefers-color-scheme:dark){
+      .bg{fill:#111820}.node{fill:#1b2632;stroke:#415166}.host{fill:#173d5d;stroke:#5280a8}
+      text{fill:#acbbca}.name{fill:#e8eef5}.public{color:#8fc4ff}.tail{color:#73d0b4}
+    }
+  </style>
+  <rect class="bg" width="880" height="186" rx="8"/>
+  <text x="126" y="37">Public internet</text>
+  <text x="436" y="37">Gateway host</text>
+  <text x="759" y="37">Your tailnet</text>
+  <rect class="node" x="24" y="54" width="204" height="102" rx="6"/>
+  <text class="name" x="126" y="98">Browser</text>
+  <text class="code" x="126" y="125">notes.example.com</text>
+  <g class="public">
+    <path class="line" d="M228 105H342m-8-6 8 6-8 6"/>
+    <text class="path" x="285" y="91">HTTPS</text>
+    <text class="code" x="285" y="131">443</text>
+  </g>
+  <rect class="host" x="348" y="54" width="176" height="102" rx="6"/>
+  <text class="name host-name" x="436" y="98">ts-egress</text>
+  <text class="host-detail" x="436" y="125">TLS + Basic auth</text>
+  <g class="tail">
+    <path class="line" d="M524 105H656m-8-6 8 6-8 6"/>
+    <text class="path" x="593" y="91">Tailscale</text>
+    <text class="code" x="593" y="131">8080</text>
+  </g>
+  <rect class="node" x="662" y="54" width="194" height="102" rx="6"/>
+  <text class="name" x="759" y="98">Notes app</text>
+  <text class="code" x="759" y="125">http://notes:8080</text>
+</svg>

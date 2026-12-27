@@ -1,0 +1,4 @@
+# Review the sources and verify the generated files in CI.
+internal/ui/dist/* linguist-generated=true
+docs/index.html linguist-generated=true
+THIRD_PARTY_NOTICES.txt linguist-generated=true

@@ -1,0 +1,14 @@
+{
+  "name": "ts-egress-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node render.mjs",
+    "check": "node render.mjs --check",
+    "screenshots": "node screenshots.mjs"
+  },
+  "devDependencies": {
+    "marked": "18.4.4",
+    "playwright-core": "1.66.1"
+  }
+}
