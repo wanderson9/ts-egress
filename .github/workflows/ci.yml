@@ -50,8 +50,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify Compose configuration
+      - name: Check shell scripts and Compose configuration
         run: |
+          shellcheck -s sh scripts/*.sh
           docker compose config --quiet
           docker compose -f compose.release.yaml config --quiet
           test "$(docker compose -f compose.release.yaml config --images)" = "ghcr.io/wanderson9/ts-egress:$(cat VERSION)"

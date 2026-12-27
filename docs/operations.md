@@ -84,7 +84,7 @@ archive=backup/your-verified-backup.tgz
 docker compose stop ts-egress &&
   export COMPOSE_PROJECT_NAME=ts-egress-restored &&
   docker compose run --rm --no-deps -T --entrypoint sh ts-egress \
-    -ec 'test -z "$(ls -A /data)" && tar -C /data -xzf -' < "$archive" &&
+    -ec 'entries=$(ls -A /data) && test -z "$entries" && tar -C /data -xzf -' < "$archive" &&
   docker compose up -d
 ```
 

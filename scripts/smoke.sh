@@ -38,7 +38,7 @@ start_smoke() {
 wait_for_console() {
     port=$(docker port "$1" 8080/tcp | sed 's/.*://')
     origin="http://127.0.0.1:$port"
-    for i in $(seq 1 30); do
+    for _ in $(seq 1 30); do
         if curl --max-time 2 -fs "$origin/api/setup/session" | grep -q "\"claimed\":$2"; then
             return
         fi
@@ -116,8 +116,17 @@ echo "Checking backup, restore to an empty volume and offline recovery"
 docker stop "$name" >/dev/null
 smoke_compose "$project" run --rm --no-deps -T --entrypoint tar ts-egress \
     -C /data -czf - . >"$work/state.tgz"
-smoke_compose "$project-restore" run --rm --no-deps -T --entrypoint sh ts-egress \
-    -ec 'test -z "$(ls -A /data)" && tar -C /data -xzf -' <"$work/state.tgz"
+restore_backup() {
+    # Check the volume inside the restore container.
+    # shellcheck disable=SC2016
+    smoke_compose "$project-restore" run --rm --no-deps -T --entrypoint sh ts-egress \
+        -ec 'entries=$(ls -A /data) && test -z "$entries" && tar -C /data -xzf -' <"$work/state.tgz"
+}
+restore_backup
+if restore_backup; then
+    echo "Restore unexpectedly wrote to a nonempty state directory" >&2
+    exit 1
+fi
 start_smoke "$project-restore" "$name-restore"
 wait_for_console "$name-restore" true
 printf '%s' '{"password":"smoke-test-password"}' | post_setup 204 login
