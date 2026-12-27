@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -155,14 +156,23 @@ func TestSetupLifecycle(t *testing.T) {
 	if w := request(s, "GET", "/api/setup/status", "", cookie); w.Code != 401 {
 		t.Fatal("logout did not revoke session")
 	}
-	resetRate(s)
-	w = request(s, "POST", "/api/setup/login", `{"password":"a long test password"}`, nil)
-	if w.Code != 204 {
-		t.Fatal("login failed", w.Body.String())
-	}
-	if w := request(s, "POST", "/api/setup/login", `{"password":"bad"}`, nil); w.Code != 429 {
-		t.Fatal("rate limit not enforced")
-	}
+	// The rate window starts before bcrypt. Test both sides with virtual
+	// time so the scheduler and bcrypt speed cannot decide the outcome.
+	synctest.Test(t, func(t *testing.T) {
+		credentials := `{"password":"a long test password"}`
+		resetRate(s)
+		if w := request(s, "POST", "/api/setup/login", credentials, nil); w.Code != http.StatusNoContent {
+			t.Fatal("login failed", w.Body.String())
+		}
+		time.Sleep(time.Second - time.Nanosecond)
+		if w := request(s, "POST", "/api/setup/login", credentials, nil); w.Code != http.StatusTooManyRequests {
+			t.Fatalf("login inside window: got %d, want 429", w.Code)
+		}
+		time.Sleep(time.Nanosecond)
+		if w := request(s, "POST", "/api/setup/login", credentials, nil); w.Code != http.StatusNoContent {
+			t.Fatalf("login after window: got %d, want 204", w.Code)
+		}
+	})
 }
 func TestSetupSecurity(t *testing.T) {
 	s, _, _ := fixture(t)
@@ -541,18 +551,25 @@ func TestTailnetLogout(t *testing.T) {
 }
 
 func TestPasswordChangeRateLimited(t *testing.T) {
-	s, _, _ := fixture(t)
-	claimed := request(s, "POST", "/api/setup/claim", claimBody(s, "initial long password"), nil)
-	if claimed.Code != http.StatusNoContent {
-		t.Fatalf("claim failed: %d %s", claimed.Code, claimed.Body.String())
-	}
-	cookie := claimed.Result().Cookies()[0]
-	first := request(s, "POST", "/api/setup/password", `{"current":"wrong password","next":"replacement long password"}`, cookie)
-	if first.Code != http.StatusBadRequest {
-		t.Fatalf("first wrong password: got %d, want 400", first.Code)
-	}
-	second := request(s, "POST", "/api/setup/password", `{"current":"wrong password","next":"replacement long password"}`, cookie)
-	if second.Code != http.StatusTooManyRequests {
-		t.Fatalf("second immediate attempt: got %d, want 429", second.Code)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		s, _, _ := fixture(t)
+		claimed := request(s, "POST", "/api/setup/claim", claimBody(s, "initial long password"), nil)
+		if claimed.Code != http.StatusNoContent {
+			t.Fatalf("claim failed: %d %s", claimed.Code, claimed.Body.String())
+		}
+		cookie := claimed.Result().Cookies()[0]
+		attempt := func(want int) {
+			t.Helper()
+			w := request(s, "POST", "/api/setup/password", `{"current":"wrong password","next":"replacement long password"}`, cookie)
+			if w.Code != want {
+				t.Fatalf("incorrect password: got %d, want %d", w.Code, want)
+			}
+		}
+		attempt(http.StatusBadRequest)
+		attempt(http.StatusTooManyRequests)
+		time.Sleep(time.Second - time.Nanosecond)
+		attempt(http.StatusTooManyRequests)
+		time.Sleep(time.Nanosecond)
+		attempt(http.StatusBadRequest)
+	})
 }
