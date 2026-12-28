@@ -146,7 +146,7 @@ summary:hover { text-decoration: underline; }
 </picture><p><strong>Visitors do not need Tailscale.</strong> Anyone can reach a published service. Protect private content with the app’s own login or per-service Basic authentication. Give the gateway access only to the backend ports it needs.</p>
 <p>The gateway accepts traffic directly on your public IP. You supply the bandwidth and any DDoS protection. It supports HTTP and HTTPS backends, streaming and WebSockets.</p>
 <h2 id="quick-start">Quick start</h2>
-<p>These steps build from source. The dashboard adds <code>+source</code> to the version. For prebuilt containers and <a href="https://github.com/wanderson9/ts-egress/blob/main/docs/operations.md#standalone-binary">Linux binaries</a>, follow the <a href="https://github.com/wanderson9/ts-egress/releases">matching release</a>.</p>
+<p>These steps build from source. The dashboard adds <code>+source</code> to the version. For a prebuilt container, use the <code>compose.yaml</code> attachment from the <a href="https://github.com/wanderson9/ts-egress/releases">matching release</a> when available. It pins the image by digest. <a href="https://github.com/wanderson9/ts-egress/blob/main/docs/operations.md#standalone-binary">Linux binaries</a> are also available.</p>
 <p><strong>The v0.2.3 image predates device checks and the setup-token file.</strong> <a href="#before-upgrading-from-v023">Read the migration steps</a> before upgrading an existing gateway.</p>
 <h3 id="1-start-the-gateway">1. Start the gateway</h3>
 <p>Use a host with <a href="https://docs.docker.com/engine/network/port-publishing/">Docker Engine 28 or later</a>, Docker Compose and a domain you control. Enable MagicDNS and <a href="https://tailscale.com/docs/how-to/set-up-https-certificates">HTTPS certificates</a> on your tailnet.</p>
@@ -162,7 +162,8 @@ docker compose exec ts-egress cat /data/setup-token
 <ol>
 <li>Open <a href="http://127.0.0.1:8080">the local console</a>, enter the setup token and create a unique local password. The token rotates on each unclaimed start and disappears after setup.</li>
 <li>Choose a device name you can disclose in public certificate logs. Enter the Tailscale administrator logins and certificate contact email. Review and accept the terms.</li>
-<li>Sign in to the intended tailnet. Keep the gateway unshared. <a href="https://github.com/wanderson9/ts-egress/blob/main/docs/operations.md#tailnet-access-policy">Restrict dashboard access</a> to your administrators on tailnet TCP <code>443</code>. Open the private dashboard from an authorized, untagged device.</li>
+<li>Sign in to the intended tailnet. If your network requires device approval, approve the gateway in Tailscale. A tagged gateway needs an explicit administrator login.</li>
+<li>Keep the gateway unshared. <a href="https://github.com/wanderson9/ts-egress/blob/main/docs/operations.md#tailnet-access-policy">Restrict dashboard access</a> to your administrators on tailnet TCP <code>443</code>. Open the private dashboard on an authorized, untagged device. If you used SSH, you can copy the dashboard URL to that device. Sign out of the local console when you&#39;re done.</li>
 </ol>
 <h3 id="3-publish-the-notes-app">3. Publish the notes app</h3>
 <p>Point your domain’s A record at the gateway. Add an AAAA record only if IPv6 works. Allow public TCP <code>80</code> and <code>443</code>. <strong>Keep the gateway’s setup port <code>8080</code> private.</strong></p>
@@ -192,15 +193,16 @@ docker compose exec ts-egress cat /data/setup-token
 </tr>
 </tbody></table>
 <details>
-<summary>View the service editor</summary><img src="images/add-service.png" data-file="add-service.png" alt="Add service form with the notes domain and device selected, Basic authentication checked and password still empty." width="500"></details><p>Choose <strong>Add service</strong>, then <strong>Save changes</strong>. Review access before confirming. Visit your HTTPS address from outside the tailnet. Check the certificate, confirm the browser asks for credentials and sign in to verify the app.</p>
+<summary>View the service editor</summary><img src="images/add-service.png" data-file="add-service.png" alt="Add service form with the notes domain and device selected, Basic authentication checked and password still empty." width="500"></details><p>Gateway Basic authentication consumes the <code>Authorization</code> header. If your app needs that header for its own login or API tokens, use the app’s authentication instead.</p>
+<p>Choose <strong>Add service</strong>, then <strong>Save changes</strong>. Review access before confirming. Visit your HTTPS address from outside the tailnet. Check the certificate, confirm the browser asks for credentials and sign in to verify the app.</p>
 <h2 id="service-status">Service status</h2>
 <p><strong>Enabled</strong> describes the route setting. The dashboard checks the Tailscale host, the app’s response to <code>HEAD /</code> and the cached certificate separately. Even a <code>401</code> or <code>405</code> confirms a response. Only an outside request tests the whole path.</p>
-<p>Expand a domain to see up to 24 hours of client activity. Restarting clears the counters. Address blocks apply across services and survive restarts.</p>
+<p>Expand a domain to see up to 24 hours of client activity. Restarting clears the counters. Address blocks apply to new requests across all services. Check the entire address range before confirming.</p>
 <picture>
   <source media="(max-width: 640px)" srcset="images/clients-mobile.png" data-file="clients-mobile.png">
   <img src="images/clients.png" data-file="clients.png" alt="Expanded notes service showing three example client addresses, requests, bytes transferred, errors, last activity and block controls." width="1120">
 </picture><h2 id="device-changes">Device changes</h2>
-<p>The gateway remembers the selected device ID. Renewing a node key keeps the route if the ID and configured name or IP stay the same. A replacement device that reuses the address stays blocked.</p>
+<p>The gateway remembers the selected device ID. Renewing a node key keeps the route if the ID and configured name or IP stay the same. If you rename a backend, update routes that use its old name. A replacement device that reuses the address stays blocked.</p>
 <picture>
   <source media="(max-width: 640px)" srcset="images/device-mobile.svg" data-file="device-mobile.svg">
   <img src="images/device.svg" data-file="device.svg" alt="The saved route points to device A. Renewing its key keeps the selection. A replacement device B with the same name stays blocked until an administrator selects and saves it." width="880">

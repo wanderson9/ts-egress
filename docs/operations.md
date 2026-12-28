@@ -15,7 +15,15 @@ Keep port 8080 on host loopback. The console listens on all interfaces **inside*
 
 The container uses a userspace Tailscale client. It needs no host Tailscale socket, TUN device or privileged mode. Keep the supplied Docker network private and attach one persistent volume at `/data`. The Docker daemon and anyone with host root access can read it.
 
-For a prebuilt image, download `compose.release.yaml` from the matching [release tag](https://github.com/wanderson9/ts-egress/releases). Save it as `compose.yaml` in a new directory. Check the tag against the release notes, then run `docker compose up -d`. Use the same directory and project name for later commands. Follow the setup instructions from that tag. Older builds differ.
+For a prebuilt image, download **compose.yaml** and **state-archive.py** from the same [release](https://github.com/wanderson9/ts-egress/releases) into an empty directory. The release attachment pins both Linux architectures by image digest. The repository template uses a version tag. Check the downloaded files against the release's SHA256SUMS and verify their attestations before use.
+
+```sh
+gh attestation verify compose.yaml --repo wanderson9/ts-egress &&
+  gh attestation verify state-archive.py --repo wanderson9/ts-egress &&
+  docker compose up -d
+```
+
+Keep using this directory and project name. Follow the setup instructions for your release. Older versions differ.
 
 ## Tailnet access policy
 
@@ -46,7 +54,8 @@ The owner is bound to its Tailscale user ID at adoption. Other named logins bind
 - The proxy supports exact domains, HTTP streaming and WebSockets. Use a Tailscale device name or address. Subnet destinations, wildcard domains and raw TCP or UDP forwarding are unsupported. Changing a route's target or credentials, disabling it or removing it ends its streams.
 - The dashboard distinguishes route enablement, Tailscale host state, an HTTP `HEAD /` check using the public Host header, and the cached certificate. A 401 or 405 confirms a response. None of these checks verifies public DNS or end-to-end availability.
 - Each service supports one optional shared Basic credential over HTTPS. New passwords are 12–72 bytes. The gateway stores bcrypt verifiers and consumes the Basic header. Ten failures limit that source for up to one minute.
-- The gateway allows 32 concurrent requests per IPv4 address or IPv6 /64, 256 per service and 512 overall. Idle reads and writes time out after 60 seconds. Send WebSocket heartbeats more often than that. Shared NAT clients share limits.
+- Public TCP connections are capped at 640 for HTTPS and 128 for HTTP. Each IPv4 address or IPv6 /64 can hold 64 HTTPS and 32 HTTP connections. Shared NAT clients share these limits.
+- The gateway allows 32 concurrent HTTPS requests per source, 256 per service and 512 overall. Backend response headers are limited to 64 KiB. Idle reads and writes time out after 60 seconds. Send WebSocket heartbeats more often than that.
 - Client activity covers up to 24 hours and resets on restart. IP and CIDR blocks persist across restarts and affect new requests across services. Limits and blocks use the socket source. If Docker presents a common proxy address for IPv6 clients, configure native IPv6 networking before relying on client-level blocks.
 - For privacy settings and key rotation, see [the security policy](../SECURITY.md). Optional country lookups disclose selected public client IPs to ipwho.is.
 
@@ -64,29 +73,28 @@ The owner is bound to its Tailscale user ID at adoption. Other named logins bind
 
 Keep one instance per dedicated local volume. State requires file locking, mode 0700 for directories and 0600 for sensitive files. Do not use symlinks or hard links. Encrypt backups and restrict access. Never start a second gateway from a copy of a live node identity.
 
-Stop the gateway before creating a consistent archive. These commands use the Compose project in the current directory and leave it stopped.
+Run the [backup helper](../scripts/state-archive.py) with Python 3 on the Docker host. These examples use a source checkout. For the prebuilt release, replace `scripts/state-archive.py` with `state-archive.py`. Verify the current Compose project and volume first. The helper refuses a missing volume, a running container or an archive without a claimed administrator.
 
 ```sh
 umask 077
 mkdir -p backup
 archive="backup/ts-egress-$(date -u +%Y%m%dT%H%M%SZ).tgz"
 docker compose stop ts-egress &&
-  docker compose run --rm --no-deps -T --entrypoint tar ts-egress -C /data -czf - . > "$archive" &&
-  tar -tzf "$archive" >/dev/null
+  python3 scripts/state-archive.py backup "$archive"
 ```
 
-Keep the archive encrypted and off the gateway host. After a routine backup, run `docker compose start ts-egress`. For a source upgrade, run `docker compose up -d --build` with the same project and volume. A previously claimed gateway keeps its password and has no setup token.
+Keep the archive **and its `.manifest.json` file** encrypted together off the host. Check the manifest's project and file list against your installation, including any routes, Tailscale state, blocks and certificates. The checksum detects damage but cannot authenticate an untrusted backup. After a routine backup, run `docker compose start ts-egress`. For a source upgrade, run `docker compose up -d --build` with the same project and volume. A claimed gateway keeps its password and has no setup token.
 
-Restore a **trusted, complete** archive into an empty volume. Keep the original project stopped. Block public traffic at the host until you have reviewed the restore. Choose a new project name and use it for every later Compose command. The following assumes the supplied named volume and the same source checkout. Review the restored administrators, routes and blocks before allowing public traffic.
+For a restore, keep the original gateway stopped. Block public traffic at the host. Use a fresh directory with the matching release files or source checkout. Choose a distinct project name in `.env` so future shells use the restored volume. Remove any conflicting shell override. The helper checks the archive against the manifest before extracting into an empty volume.
 
 ```sh
-archive=backup/your-verified-backup.tgz
-docker compose stop ts-egress &&
-  export COMPOSE_PROJECT_NAME=ts-egress-restored &&
-  docker compose run --rm --no-deps -T --entrypoint sh ts-egress \
-    -ec 'entries=$(ls -A /data) && test -z "$entries" && tar -C /data -xzf -' < "$archive" &&
-  docker compose up -d
+unset COMPOSE_PROJECT_NAME
+archive=/path/to/your-verified-backup.tgz
+(set -C && printf 'COMPOSE_PROJECT_NAME=ts-egress-restored\n' > .env) &&
+  python3 scripts/state-archive.py restore "$archive"
 ```
+
+After a successful restore, check the reported volume and run `docker compose up -d` in the new directory. Review the restored administrators, routes and blocks before allowing public traffic. If extraction failed, keep the gateway stopped and retry with an empty volume.
 
 Change the local password at [the password page](http://127.0.0.1:8080/password). For offline recovery, stop the service and enter a new password at the prompt. Add `-recover-admins admin@example.com` after `-recover-admin` to replace the Tailscale administrator list, clear previous user ID bindings and turn off open access. Omitting it preserves those settings.
 

@@ -20,7 +20,7 @@ Security fixes target the latest release. Source changes may be unreleased. Chec
 
 The dashboard derives identity from the connection through Tailscale WhoIs and checks the current network map. A shared device, a tagged device or a forwarded identity header cannot act as a human administrator. Do not [share the gateway](https://tailscale.com/docs/features/sharing) or forward requests to the dashboard from a trusted device. Keep open access off. Login names entered manually bind to a user ID on first verified access. Verify the account and restrict the tailnet policy **before** granting access.
 
-The gateway trusts Tailscale's control plane, local network map and device keys. Policy and membership changes take time to reach nodes. New connections check the selected device before and after dialing. The gateway rechecks established connections on a ten-second poll and closes them on logout. A stale network map can delay revocation. For immediate isolation, stop the gateway or block public traffic at the host.
+The gateway trusts Tailscale's control plane, local network map and device keys. Policy and membership changes take time to reach nodes. New connections check the selected device and configured name or IP before and after dialing. The gateway rechecks established connections on a ten-second poll and closes them on logout. A stale network map can delay revocation. For immediate isolation, stop the gateway or block public traffic at the host.
 
 Backends receive a rewritten client address from the direct connection. The gateway strips common forwarded identity headers. Do not treat arbitrary request headers or the gateway's Tailscale source IP as proof of a visitor's identity. A trusted proxy in front of the gateway also changes what IP blocking and rate limits can see.
 
@@ -34,7 +34,15 @@ Backends receive a rewritten client address from the direct connection. The gate
 - **Basic authentication.** The local and per-service passwords are separate. `settings.json` and `routes.json` contain bcrypt verifiers. Change a service's password in Edit and save the route. A blank new password keeps the existing verifier for the same domain and username. Turning off Basic authentication removes the gateway's password check.
 - **Public TLS.** `certs/` contains the ACME account and domain private keys. Renewal can reuse a domain key. Disabling or removing a route stops new public service requests but does not erase the files or revoke the certificate. Existing automatic renewal work may persist until restart. To force replacement, stop the gateway, back up state and move only the affected `certs/<domain>` and `certs/<domain>+rsa` entries to secure quarantine. Preserve `acme_account+key` unless handling account compromise. Restart, verify public DNS, request the enabled domain and inspect the new certificate externally. Reissuance can cause downtime and is subject to CA limits. Follow [Let's Encrypt revocation guidance](https://letsencrypt.org/docs/revoking/) for exposed keys.
 
+## Storage warnings
+
+If a save fails before file replacement, the previous file remains in place. An opt-out from country lookups still stops lookups immediately. If file replacement succeeds but the gateway cannot confirm the directory write, the new policy takes effect and the console warns that the change may be lost after a restart.
+
+Check the volume and host logs. Review the current policy before retrying the save. If public access is uncertain, block public traffic at the host until you have verified the saved configuration after a restart. Keep the entire state directory together during recovery.
+
 ## Privacy and availability
+
+Withdrawing certificate consent blocks new public HTTPS requests across all domains, including those with valid cached certificates. Existing streams can continue. Restoring consent can make enabled services public again. Review the affected domains first.
 
 The gateway contacts Tailscale, configured backends and the ACME provider. The UI can trigger a cached GitHub release check at most hourly. The supplied builds use `ts_omit_logtail`. Administrator logins, connection errors, hostnames or client addresses can appear in local logs. Limit access and retention.
 

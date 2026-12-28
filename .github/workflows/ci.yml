@@ -41,8 +41,8 @@ jobs:
           cd web && npm run format:check && npm test
       - name: Scan Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 -tags=ts_omit_logtail,ts_omit_webclient ./...
-      - name: Check both Linux release archives
-        run: sh scripts/package-binaries.sh "$RUNNER_TEMP/release"
+      - name: Check release packaging with a placeholder index digest
+        run: sh scripts/package-binaries.sh "$RUNNER_TEMP/release" "sha256:$(sha256sum compose.release.yaml | cut -d ' ' -f 1)"
 
   container:
     runs-on: ubuntu-24.04
@@ -53,9 +53,8 @@ jobs:
       - name: Check shell scripts and Compose configuration
         run: |
           shellcheck -s sh scripts/*.sh
-          docker compose config --quiet
-          docker compose -f compose.release.yaml config --quiet
-          test "$(docker compose -f compose.release.yaml config --images)" = "ghcr.io/wanderson9/ts-egress:$(cat VERSION)"
+          sh scripts/check-compose.sh compose.yaml ts-egress:local
+          sh scripts/check-compose.sh compose.release.yaml "ghcr.io/wanderson9/ts-egress:$(cat VERSION)"
       - name: Exercise isolated container startup, authentication, restart, and persistence
         run: make smoke
       - name: Scan and verify both release platforms

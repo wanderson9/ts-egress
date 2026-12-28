@@ -23,7 +23,8 @@ cleanup_smoke() {
     smoke_compose "$project-restore" down --volumes --remove-orphans || :
     smoke_compose "$project" down --volumes --remove-orphans || :
     docker image rm --no-prune "ts-egress:$project" >/dev/null 2>&1 || :
-    rm -f "$override" "$cookie" "$work/state.tgz" "$work/recovery.log"
+    rm -f "$override" "$cookie" "$work/state.tgz" "$work/state.tgz.manifest.json" \
+        "$work/check.log" "$work/verified.json" "$work/recovery.log"
     rmdir "$work"
 }
 trap cleanup_smoke EXIT
@@ -112,21 +113,30 @@ printf '%s' '{"password":"wrong-password"}' | post_setup 403 login
 sleep 1
 printf '%s' '{"password":"smoke-test-password"}' | post_setup 204 login
 
-echo "Checking backup, restore to an empty volume and offline recovery"
-docker stop "$name" >/dev/null
-smoke_compose "$project" run --rm --no-deps -T --entrypoint tar ts-egress \
-    -C /data -czf - . >"$work/state.tgz"
-restore_backup() {
-    # Check the volume inside the restore container.
-    # shellcheck disable=SC2016
-    smoke_compose "$project-restore" run --rm --no-deps -T --entrypoint sh ts-egress \
-        -ec 'entries=$(ls -A /data) && test -z "$entries" && tar -C /data -xzf -' <"$work/state.tgz"
+echo "Checking stopped backup, integrity, empty restore and offline recovery"
+state_archive() {
+    COMPOSE_FILE="$PWD/compose.yaml:$override" COMPOSE_PROJECT_NAME="$1" \
+        python3 scripts/state-archive.py "$2" "$work/state.tgz"
 }
-restore_backup
-if restore_backup; then
-    echo "Restore unexpectedly wrote to a nonempty state directory" >&2
-    exit 1
-fi
+reject_archive() {
+    if state_archive "$1" "$2" >"$work/check.log" 2>&1; then
+        echo "Unexpected $2 success for $1" >&2
+        exit 1
+    fi
+    grep -qF "$3" "$work/check.log" || { cat "$work/check.log" >&2; exit 1; }
+}
+reject_archive "$project" backup "Stop all containers"
+docker stop "$name" >/dev/null
+smoke_compose "$project-restore" run --rm --no-deps -T --entrypoint true ts-egress
+reject_archive "$project-restore" backup "Missing claimed settings.json"
+test ! -e "$work/state.tgz"
+state_archive "$project" backup
+mv "$work/state.tgz.manifest.json" "$work/verified.json"
+printf '{"files":{},"sha256":"incorrect"}' > "$work/state.tgz.manifest.json"
+reject_archive "$project-restore" restore "differs from the manifest"
+mv "$work/verified.json" "$work/state.tgz.manifest.json"
+state_archive "$project-restore" restore
+reject_archive "$project-restore" restore "Restore volume is not empty"
 start_smoke "$project-restore" "$name-restore"
 wait_for_console "$name-restore" true
 printf '%s' '{"password":"smoke-test-password"}' | post_setup 204 login

@@ -26,7 +26,7 @@ The gateway accepts traffic directly on your public IP. You supply the bandwidth
 
 ## Quick start
 
-These steps build from source. The dashboard adds `+source` to the version. For prebuilt containers and [Linux binaries](docs/operations.md#standalone-binary), follow the [matching release](https://github.com/wanderson9/ts-egress/releases).
+These steps build from source. The dashboard adds `+source` to the version. For a prebuilt container, use the `compose.yaml` attachment from the [matching release](https://github.com/wanderson9/ts-egress/releases) when available. It pins the image by digest. [Linux binaries](docs/operations.md#standalone-binary) are also available.
 
 **The v0.2.3 image predates device checks and the setup-token file.** [Read the migration steps](#before-upgrading-from-v023) before upgrading an existing gateway.
 
@@ -51,7 +51,8 @@ ssh -N -L 127.0.0.1:8080:127.0.0.1:8080 user@host
 
 1. Open [the local console](http://127.0.0.1:8080), enter the setup token and create a unique local password. The token rotates on each unclaimed start and disappears after setup.
 2. Choose a device name you can disclose in public certificate logs. Enter the Tailscale administrator logins and certificate contact email. Review and accept the terms.
-3. Sign in to the intended tailnet. Keep the gateway unshared. [Restrict dashboard access](docs/operations.md#tailnet-access-policy) to your administrators on tailnet TCP `443`. Open the private dashboard from an authorized, untagged device.
+3. Sign in to the intended tailnet. If your network requires device approval, approve the gateway in Tailscale. A tagged gateway needs an explicit administrator login.
+4. Keep the gateway unshared. [Restrict dashboard access](docs/operations.md#tailnet-access-policy) to your administrators on tailnet TCP `443`. Open the private dashboard on an authorized, untagged device. If you used SSH, you can copy the dashboard URL to that device. Sign out of the local console when you're done.
 
 ### 3. Publish the notes app
 
@@ -73,13 +74,15 @@ In **Services**, choose **Add service**. Replace these example values with your 
 
 </details>
 
+Gateway Basic authentication consumes the `Authorization` header. If your app needs that header for its own login or API tokens, use the app’s authentication instead.
+
 Choose **Add service**, then **Save changes**. Review access before confirming. Visit your HTTPS address from outside the tailnet. Check the certificate, confirm the browser asks for credentials and sign in to verify the app.
 
 ## Service status
 
 **Enabled** describes the route setting. The dashboard checks the Tailscale host, the app’s response to `HEAD /` and the cached certificate separately. Even a `401` or `405` confirms a response. Only an outside request tests the whole path.
 
-Expand a domain to see up to 24 hours of client activity. Restarting clears the counters. Address blocks apply across services and survive restarts.
+Expand a domain to see up to 24 hours of client activity. Restarting clears the counters. Address blocks apply to new requests across all services. Check the entire address range before confirming.
 
 <picture>
   <source media="(max-width: 640px)" srcset="docs/images/clients-mobile.png">
@@ -88,7 +91,7 @@ Expand a domain to see up to 24 hours of client activity. Restarting clears the 
 
 ## Device changes
 
-The gateway remembers the selected device ID. Renewing a node key keeps the route if the ID and configured name or IP stay the same. A replacement device that reuses the address stays blocked.
+The gateway remembers the selected device ID. Renewing a node key keeps the route if the ID and configured name or IP stay the same. If you rename a backend, update routes that use its old name. A replacement device that reuses the address stays blocked.
 
 <picture>
   <source media="(max-width: 640px)" srcset="docs/images/device-mobile.svg">

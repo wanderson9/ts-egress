@@ -65,11 +65,12 @@ try {
       case '/app.css': return request.fulfill({ path: fileURLToPath(new URL(url.pathname.slice(1), dist)) });
       case '/api/status': {
         const examples = page.viewportSize().width < 600 ? [routes[0], routes[3]] : routes;
-        return request.fulfill({ json: { routes: adding ? examples.slice(1) : examples, revision: 1, sites, health } });
+        return request.fulfill({ json: { routes: adding ? examples.slice(1) : examples, revision: 1, sites, health,
+          connection: { configured: true, state: 'connected', needsLogin: false, acceptTerms: true } } });
       }
-      case '/api/activity': return request.fulfill({ json: { activity: { ...notes, clients, limited: false }, countries: {}, blockingAvailable: true } });
+      case '/api/activity': return request.fulfill({ json: { activity: { ...notes, clients, limited: false }, countries: {}, blockingAvailable: true, blocksRevision: 1 } });
       case '/api/version': return request.fulfill({ json: { version: version + '+source', updateAvailable: false } });
-      case '/api/geolocation': return request.fulfill({ json: { enabled: false } });
+      case '/api/geolocation': return request.fulfill({ json: { enabled: false, persisted: true } });
       case '/api/setup/status': return request.fulfill({ json: { tailnet: { state: 'connected', peers } } });
       default: errors.push(url.pathname); return request.abort();
     }
