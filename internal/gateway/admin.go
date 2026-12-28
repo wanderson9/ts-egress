@@ -36,8 +36,9 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		mux.Handle("GET /api/setup/", settings)
 		mux.Handle("POST /api/setup/", settings)
 		mux.Handle("PUT /api/setup/", settings)
-		mux.Handle("GET /setup", settings)
 	}
+	// Old bookmarks must use the same service editor and access review.
+	mux.Handle("GET /setup", http.RedirectHandler("/dashboard", http.StatusSeeOther))
 	mux.HandleFunc("GET /api/blocks", func(w http.ResponseWriter, r *http.Request) {
 		if g.Blocks == nil {
 			http.Error(w, "IP blocking unavailable", http.StatusServiceUnavailable)

@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -573,93 +572,9 @@ func run() error {
 	local := server(rt.setup)
 	local.ReadTimeout = 15 * time.Second
 	local.WriteTimeout = 30 * time.Second
-	manager := &autocert.Manager{Prompt: func(tos string) bool { return store.Get().AcceptTerms }, Cache: autocert.DirCache(filepath.Join(*state, "certs")), HostPolicy: func(ctx context.Context, host string) error {
-		if !store.Get().AcceptTerms {
-			return errors.New("accept certificate terms in setup first")
-		}
-		return g.Allows(ctx, host)
-	}}
-	// Read the contact from persistent settings for each new ACME account. The
-	// manager is created after first-run settings exist, never with a stale email.
-	var certMu sync.Mutex
-	var active *autocert.Manager
-	certificate := func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		if err := g.Allows(ctx, hello.ServerName); err != nil {
-			return nil, err
-		}
-		v := store.Get()
-		if !v.AcceptTerms {
-			return nil, errors.New("certificate terms not accepted")
-		}
-		certMu.Lock()
-		if active == nil {
-			manager.Email = v.Email
-			active = manager
-		}
-		m := active
-		certMu.Unlock()
-		// ACME validation handshakes must not overwrite issuance state.
-		challenge := len(hello.SupportedProtos) == 1 && hello.SupportedProtos[0] == "acme-tls/1"
-		var issuance *gateway.Issuance
-		if !challenge {
-			issuance = g.Health.StartIssuance(hello.ServerName)
-		}
-		if issuance != nil {
-			defer issuance.Finish(g.Health)
-		}
-		cert, err := m.GetCertificate(hello)
-		if !challenge {
-			issuance.Complete(g.Health, cert, err)
-		}
-		return cert, err
-	}
-	g.RetryCertificate = func(jobCtx context.Context, domain string) (*tls.Certificate, error) {
-		if err := g.Allows(jobCtx, domain); err != nil {
-			return nil, err
-		}
-		v := store.Get()
-		if !v.AcceptTerms {
-			return nil, errors.New("certificate terms not accepted")
-		}
-		certMu.Lock()
-		if active == nil {
-			manager.Email = v.Email
-			active = manager
-		}
-		m := active
-		certMu.Unlock()
-		type result struct {
-			cert *tls.Certificate
-			err  error
-		}
-		done := make(chan result, 1)
-		// autocert uses its own five-minute context, not ClientHelloInfo.Context.
-		// Detach our waiter on cancellation; it must never publish stale health.
-		go func() {
-			cert, err := m.GetCertificate(&tls.ClientHelloInfo{ServerName: domain, SupportedVersions: []uint16{tls.VersionTLS13, tls.VersionTLS12}, CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}, SupportedCurves: []tls.CurveID{tls.CurveP256}, SignatureSchemes: []tls.SignatureScheme{tls.ECDSAWithP256AndSHA256}})
-			done <- result{cert, err}
-		}()
-		select {
-		case <-jobCtx.Done():
-			return nil, jobCtx.Err()
-		case r := <-done:
-			return r.cert, r.err
-		}
-	}
-	tlsConfig := manager.TLSConfig()
-	tlsConfig.MinVersion = tls.VersionTLS12
-	tlsConfig.GetCertificate = certificate
-	plain := server(manager.HTTPHandler(http.HandlerFunc(g.Redirect)))
-	plain.ReadTimeout = 15 * time.Second
-	plain.WriteTimeout = 15 * time.Second
-	secure := server(gateway.IdleTimeout(g.Admission.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !store.Get().AcceptTerms {
-			gateway.ErrorPage(w, r, http.StatusServiceUnavailable)
-			return
-		}
-		g.ServeHTTP(w, r)
-	}))))
-	secure.TLSConfig = tlsConfig
+	plain, secure := publicServers(ctx, store, g, &autocert.Manager{
+		Cache: autocert.DirCache(filepath.Join(*state, "certs")),
+	})
 	listeners := []net.Listener{}
 	defer func() {
 		for _, ln := range listeners {
