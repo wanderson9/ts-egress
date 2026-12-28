@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"sync"
 	"time"
 )
@@ -37,22 +38,40 @@ func isUpstreamBodyTimeout(err error) bool {
 	return errors.As(err, &timeout)
 }
 
-// upstreamBodyIdleTimeout bounds stalled upstream body reads, not stream age.
+// upstreamBodyIdleTimeout bounds stalled transfers, not stream age.
 const upstreamBodyIdleTimeout = PublicIdleTimeout
 
-// upstreamTimeoutTransport gives each request a private cancellation context.
-// The body wrapper bounds each blocked body read; cancellation
-// stops only this request/HTTP2 stream, never the shared connection.
+// Give each request a private cancellation context. Timing out a transfer
+// cancels its HTTP/2 stream while leaving the shared connection available.
 type upstreamTimeoutTransport struct {
 	base    http.RoundTripper
 	timeout time.Duration
 }
 
 func (t upstreamTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx, cancel := context.WithCancel(req.Context())
-	resp, err := t.base.RoundTrip(req.Clone(ctx))
+	ctx, cancelCause := context.WithCancelCause(req.Context())
+	out := req.Clone(ctx)
+	var upload *upstreamUpload
+	if out.Body != nil && out.Body != http.NoBody {
+		upload = &upstreamUpload{ReadCloser: out.Body, timeout: t.timeout, cancel: cancelCause}
+		out.Body = upload
+		out = out.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn:      func(httptrace.GotConnInfo) { upload.progress() },
+			WroteRequest: func(httptrace.WroteRequestInfo) { upload.wroteRequest() },
+		}))
+	}
+	cancel := func() {
+		if upload != nil {
+			upload.stop()
+		}
+		cancelCause(nil)
+	}
+	resp, err := t.base.RoundTrip(out)
 	if err != nil {
 		cancel()
+		if context.Cause(ctx) == errUploadTimeout {
+			return nil, errUploadTimeout
+		}
 		return nil, err
 	}
 	if resp.Body == nil || resp.Body == http.NoBody {
@@ -60,6 +79,9 @@ func (t upstreamTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, 
 		return resp, nil
 	}
 	if resp.StatusCode == http.StatusSwitchingProtocols {
+		if upload != nil {
+			upload.stop()
+		}
 		if duplex, ok := resp.Body.(io.ReadWriteCloser); ok {
 			resp.Body = &cancelOnCloseBody{ReadWriteCloser: duplex, cancel: cancel}
 		} else {
@@ -67,8 +89,105 @@ func (t upstreamTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, 
 		}
 		return resp, nil
 	}
+	if upload != nil {
+		upload.gotResponse()
+	}
 	resp.Body = &upstreamIdleBody{ReadCloser: resp.Body, timeout: t.timeout, cancel: cancel}
 	return resp, nil
+}
+
+var errUploadTimeout = upstreamUploadTimeoutError{}
+
+type upstreamUploadTimeoutError struct{}
+
+func (upstreamUploadTimeoutError) Error() string   { return "upstream request body idle timeout" }
+func (upstreamUploadTimeoutError) Timeout() bool   { return true }
+func (upstreamUploadTimeoutError) Temporary() bool { return true }
+
+// ResponseHeaderTimeout starts only after the request has been written. Bound
+// the intervals in which the transport holds body bytes but does not request
+// more. A slow client is handled separately by the public read deadline.
+type upstreamUpload struct {
+	io.ReadCloser
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+
+	mu       sync.Mutex
+	deadline time.Time
+	timer    *time.Timer
+	written  bool
+	replied  bool
+	stopped  bool
+}
+
+func (u *upstreamUpload) Read(p []byte) (int, error) {
+	u.mu.Lock()
+	u.deadline = time.Time{}
+	u.mu.Unlock()
+	n, err := u.ReadCloser.Read(p)
+	u.progress()
+	return n, err
+}
+
+func (u *upstreamUpload) progress() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.stopped {
+		return
+	}
+	u.deadline = time.Now().Add(u.timeout)
+	if u.timer == nil {
+		u.timer = time.AfterFunc(u.timeout, u.check)
+	}
+}
+
+func (u *upstreamUpload) check() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	remaining := time.Until(u.deadline)
+	switch {
+	case u.stopped || u.deadline.IsZero():
+		u.timer = nil
+	case remaining > 0:
+		// Reuse one timer across chunks of a progressing upload.
+		u.timer.Reset(remaining)
+	default:
+		u.stopped = true
+		u.cancel(errUploadTimeout)
+	}
+}
+
+// HTTP/1 may still have a buffered flush pending at WroteRequest. HTTP/2
+// allows the response to start before the request finishes. Wait for both.
+func (u *upstreamUpload) wroteRequest() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.written = true
+	if u.replied {
+		u.stopLocked()
+	}
+}
+
+func (u *upstreamUpload) gotResponse() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.replied = true
+	if u.written {
+		u.stopLocked()
+	}
+}
+
+func (u *upstreamUpload) stop() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.stopLocked()
+}
+
+func (u *upstreamUpload) stopLocked() {
+	u.stopped = true
+	if u.timer != nil {
+		u.timer.Stop()
+	}
 }
 
 type cancelOnCloseBody struct {

@@ -7,9 +7,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -305,12 +308,30 @@ func (h *Health) SetPeers(peers map[string]PeerHealth) {
 	defer h.mu.Unlock()
 	h.peers = peers
 }
+
+// Use standard labels to keep backend-supplied reason phrases out of snapshots.
+func statusLabel(code int) string {
+	if label := http.StatusText(code); label != "" {
+		return strconv.Itoa(code) + " " + label
+	}
+	return strconv.Itoa(code)
+}
+
+// Transport errors can contain a malformed upstream response header.
+func backendDetail(detail string) string {
+	const limit, suffix = 512, "…"
+	if len(detail) <= limit {
+		return detail
+	}
+	return strings.ToValidUTF8(detail[:limit-len(suffix)], "?") + suffix
+}
+
 func (h *Health) Response(domain string, err string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	v := h.services[domain]
 	v.LastResponse = time.Now()
-	v.LastError = err
+	v.LastError = backendDetail(err)
 	h.services[domain] = v
 }
 func (h *Health) matches(r Route) bool {
@@ -326,7 +347,7 @@ func (h *Health) responseForRoute(r Route, err string) {
 	}
 	v := h.services[domain]
 	v.LastResponse = time.Now()
-	v.LastError = err
+	v.LastError = backendDetail(err)
 	h.services[domain] = v
 }
 func (h *Health) Issuing(domain string) {

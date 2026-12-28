@@ -18,7 +18,8 @@ function setup(admins: string[] = ['admin@example.com']) {
   const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
     if (init?.method === 'PUT') return response(null, 204);
     if (url === '/api/geolocation') return response({ enabled: false });
-    if (url === '/api/blocks') return response({ ips: [] });
+    if (url === '/api/blocks') return response({ ips: [], revision: 12 });
+    if (url === '/api/blocks/preview') return response({ ip: '2001:db8:1:2::/64' });
     return response({
       settings: {
         hostname: 'gateway',
@@ -224,13 +225,17 @@ describe('Settings drafts and administrator changes', () => {
     render(<Settings />);
     const user = userEvent.setup();
     const range = await screen.findByLabelText('IP address or range');
-    await user.type(range, ' 2001:db8:1:2::/64 ');
+    await user.type(range, ' 2001:db8:1:2::42/64 ');
     await user.click(screen.getByRole('button', { name: 'Block' }));
+    await screen.findByRole('alertdialog', { name: 'Block 2001:db8:1:2::/64?' });
+    expect(fetcher.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Block range' }));
     await waitFor(() =>
       expect(fetcher).toHaveBeenCalledWith(
         '/api/blocks',
         expect.objectContaining({
           method: 'PUT',
+          headers: expect.objectContaining({ 'If-Match': '12' }),
           body: JSON.stringify({ ip: '2001:db8:1:2::/64', blocked: true }),
         }),
       ),

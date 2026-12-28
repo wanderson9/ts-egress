@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Form, Link } from 'react-aria-components';
-import { api, type SetupStatus } from './api';
+import { api, AppliedError, type Route, type SetupStatus } from './api';
 import { Check, Confirm, Field, Notice, Status } from './components';
 import { LoggedOut, Popup } from './Dialogs';
+import { BlockSettings } from './Blocks';
+
+type Review = { https?: { revision: number; routes: Route[] } };
+type CountryPreference = { enabled: boolean; persisted: boolean };
 
 export function Settings() {
   useEffect(() => {
@@ -11,19 +15,17 @@ export function Settings() {
   const [data, setData] = useState<SetupStatus>();
   const [savedSettings, setSavedSettings] = useState<SetupStatus['settings']>();
   const [admins, setAdmins] = useState('');
-  const [geo, setGeo] = useState<boolean>();
-  const [blocks, setBlocks] = useState<string[]>();
-  const [blocksError, setBlocksError] = useState('');
-  const [newBlock, setNewBlock] = useState('');
+  const [geo, setGeo] = useState<CountryPreference>();
+  const [geoError, setGeoError] = useState('');
   const [connectionError, setConnectionError] = useState('');
   const [connectionChecked, setConnectionChecked] = useState<Date>();
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
+  const settingsEpoch = useRef(0);
   const [loggedOut, setLoggedOut] = useState(false);
-  const [confirmLockout, setConfirmLockout] = useState(false);
-  const [confirmOpenAccess, setConfirmOpenAccess] = useState(false);
+  const [review, setReview] = useState<Review>();
   const [accessLost, setAccessLost] = useState(false);
   const nextAdmins = admins
     .split(',')
@@ -38,102 +40,158 @@ export function Settings() {
       .map((value) => value.trim())
       .filter(Boolean)
       .join(',');
+  const changesHTTPS = data?.settings.acceptTerms !== savedSettings?.acceptTerms;
   const dirty =
     !!data &&
     !!savedSettings &&
     (normalizedAdmins(nextAdmins) !== normalizedAdmins(savedSettings.admins ?? []) ||
       data.settings.email !== savedSettings.email ||
-      data.settings.acceptTerms !== savedSettings.acceptTerms);
-  async function saveSettings(confirmed = false) {
+      changesHTTPS);
+
+  function acceptSettings(next: SetupStatus) {
+    settingsEpoch.current++;
+    setData(next);
+    setSavedSettings(next.settings);
+    setAdmins((next.settings.admins ?? []).join(','));
+  }
+  async function reloadSettings() {
     if (!data || busyRef.current) return;
-    if ((removesAccess || changesToOpenAccess) && !confirmed) {
-      if (removesAccess) setConfirmLockout(true);
-      else setConfirmOpenAccess(true);
-      return;
-    }
     busyRef.current = true;
     setBusy(true);
     setError('');
-    let persisted = false;
+    setMessage('');
     try {
-      await api(
-        '/api/setup/settings',
-        'PUT',
-        { ...data.settings, admins: nextAdmins, openAccess: nextAdmins.length === 0 },
-        {
+      acceptSettings(await api<SetupStatus>('/api/setup/status'));
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+  async function saveSettings(confirmed?: Review) {
+    if (!data || busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      if (!confirmed && (changesHTTPS || removesAccess || changesToOpenAccess)) {
+        if (changesHTTPS) {
+          const { revision, routes } = await api<{ revision: number; routes: Route[] }>(
+            '/api/status',
+          );
+          if (!Number.isSafeInteger(revision) || !Array.isArray(routes))
+            throw new Error('Could not verify the current services. Try again.');
+          setReview({ https: { revision, routes: routes.filter((route) => route.enabled) } });
+        } else {
+          setReview({});
+        }
+        return;
+      }
+      const settings = {
+        ...data.settings,
+        admins: nextAdmins,
+        openAccess: nextAdmins.length === 0 && (changesToOpenAccess || !!data.settings.openAccess),
+      };
+      let warning = '';
+      try {
+        await api('/api/setup/settings', 'PUT', settings, {
           'If-Match': String(data.settingsRevision),
           ...(confirmed && changesToOpenAccess ? { 'X-Confirm-Admin-Change': '1' } : {}),
           ...(confirmed && removesAccess ? { 'X-Confirm-Admin-Lockout': '1' } : {}),
-        },
-      );
-      persisted = true;
-      setConfirmLockout(false);
-      setConfirmOpenAccess(false);
+          ...(confirmed?.https
+            ? { 'X-Confirm-Public-HTTPS-Revision': String(confirmed.https.revision) }
+            : {}),
+        });
+      } catch (e) {
+        if (!(e instanceof AppliedError)) throw e;
+        warning = e.message;
+      }
+      setReview(undefined);
+      acceptSettings({ ...data, settings, storageWarning: warning });
       if (removesAccess) {
         setAccessLost(true);
-        setSavedSettings({ ...data.settings, admins: nextAdmins });
-        setData({ ...data, settings: { ...data.settings, admins: nextAdmins } });
-        setAdmins(nextAdmins.join(','));
-        setMessage('Settings saved. Your administrator access was removed.');
+        setMessage(`${warning || 'Settings saved.'} Your administrator access was removed.`);
         return;
       }
-      const next = await api<SetupStatus>('/api/setup/status');
-      setData(next);
-      setSavedSettings(next.settings);
-      setAdmins((next.settings.admins ?? []).join(','));
-      setMessage('Settings saved.');
+      try {
+        const next = await api<SetupStatus>('/api/setup/status');
+        acceptSettings(next);
+        if (!warning) setMessage('Settings saved.');
+        else if (!next.storageWarning) setError(warning);
+      } catch (e) {
+        setError(
+          `${warning ? 'Settings applied' : 'Settings were saved'}, but status could not be refreshed. Reload before saving again. ${(e as Error).message}`,
+        );
+      }
     } catch (e) {
-      setError(
-        persisted
-          ? `Settings were saved, but status could not be refreshed. Reload before saving again. ${(e as Error).message}`
-          : (e as Error).message,
-      );
+      setError((e as Error).message);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+  async function readGeo() {
+    try {
+      setGeo(await api<CountryPreference>('/api/geolocation'));
+      setGeoError('');
+    } catch (e) {
+      setGeo(undefined);
+      setGeoError((e as Error).message);
+    }
+  }
+  useEffect(() => {
+    void readGeo();
+  }, []);
+  async function saveGeo(enabled: boolean) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setMessage('');
+    setGeoError('');
+    try {
+      await api('/api/geolocation', 'PUT', { enabled });
+      setGeo({ enabled, persisted: true });
+      setMessage('Country lookup preference saved.');
+    } catch (e) {
+      // Opting out stops lookups immediately, even when the disk write fails.
+      setGeo(undefined);
+      await readGeo();
+      setGeoError((reason) => [(e as Error).message, reason].filter(Boolean).join(' '));
     } finally {
       busyRef.current = false;
       setBusy(false);
     }
   }
   useEffect(() => {
-    api<{ enabled: boolean }>('/api/geolocation')
-      .then((v) => setGeo(v.enabled))
-      .catch((e) => setError(e.message));
-  }, []);
-  useEffect(() => {
     if (accessLost || loggedOut) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
-    let initialized = false;
     async function poll() {
-      await Promise.all([
-        api<SetupStatus>('/api/setup/status')
-          .then((value) => {
-            if (!active) return;
-            if (!initialized) {
-              setData(value);
-              setSavedSettings(value.settings);
-              setAdmins((value.settings.admins ?? []).join(','));
-              initialized = true;
-            } else {
-              // Refresh observations, never overwrite an administrator's draft or revision.
-              setData((previous) => (previous ? { ...previous, tailnet: value.tailnet } : value));
-            }
-            setConnectionError('');
-            setConnectionChecked(new Date());
-          })
-          .catch((e) => {
-            if (active) setConnectionError(e.message);
-          }),
-        api<{ ips: string[] }>('/api/blocks')
-          .then((value) => {
-            if (active) {
-              setBlocks(value.ips);
-              setBlocksError('');
-            }
-          })
-          .catch((e) => {
-            if (active) setBlocksError(e.message);
-          }),
-      ]);
+      const epoch = settingsEpoch.current;
+      try {
+        const value = await api<SetupStatus>('/api/setup/status');
+        if (active && epoch === settingsEpoch.current) {
+          if (epoch === 0) {
+            acceptSettings(value);
+          } else {
+            // Refresh observations without replacing an administrator's draft or revision.
+            setData(
+              (previous) =>
+                previous && {
+                  ...previous,
+                  tailnet: value.tailnet,
+                  storageWarning: value.storageWarning,
+                },
+            );
+          }
+          setConnectionError('');
+          setConnectionChecked(new Date());
+        }
+      } catch (e) {
+        if (active && epoch === settingsEpoch.current) setConnectionError((e as Error).message);
+      }
       if (active) timer = setTimeout(poll, 5000);
     }
     void poll();
@@ -163,7 +221,7 @@ export function Settings() {
       <div className="page-heading">
         <h1>Settings</h1>
       </div>
-      <Notice message={error || message} />
+      <Notice message={review ? '' : error || message} />
       {accessLost ? (
         <p>
           Use an allowed Tailscale identity to manage this gateway. If no allowed administrator can
@@ -179,6 +237,11 @@ export function Settings() {
         <>
           <section className="panel padded">
             <h2>Gateway</h2>
+            {data.storageWarning && (
+              <p className="error" role="alert">
+                {data.storageWarning}
+              </p>
+            )}
             <Form
               onSubmit={(event) => {
                 event.preventDefault();
@@ -220,172 +283,65 @@ export function Settings() {
                     label="Reload settings"
                     title="Discard unsaved changes?"
                     isDisabled={busy}
-                    onConfirm={async () => {
-                      if (busyRef.current) return;
-                      busyRef.current = true;
-                      setBusy(true);
-                      try {
-                        const next = await api<SetupStatus>('/api/setup/status');
-                        setData(next);
-                        setSavedSettings(next.settings);
-                        setAdmins((next.settings.admins ?? []).join(','));
-                      } catch (e) {
-                        setError((e as Error).message);
-                      } finally {
-                        busyRef.current = false;
-                        setBusy(false);
-                      }
-                    }}
+                    onConfirm={reloadSettings}
                   >
                     Your unsaved edits will be discarded.
                   </Confirm>
                 ) : (
-                  <Button
-                    className="secondary"
-                    isDisabled={busy || dirty}
-                    onPress={async () => {
-                      if (busyRef.current) return;
-                      busyRef.current = true;
-                      setBusy(true);
-                      setError('');
-                      try {
-                        const next = await api<SetupStatus>('/api/setup/status');
-                        setData(next);
-                        setSavedSettings(next.settings);
-                        setAdmins((next.settings.admins ?? []).join(','));
-                      } catch (e) {
-                        setError((e as Error).message);
-                      } finally {
-                        busyRef.current = false;
-                        setBusy(false);
-                      }
-                    }}
-                  >
+                  <Button className="secondary" isDisabled={busy || dirty} onPress={reloadSettings}>
                     Reload settings
                   </Button>
                 )}
-                <Button type="submit" isDisabled={busy || !dirty}>
-                  Save settings
+                <Button type="submit" isDisabled={busy || (!dirty && !data.storageWarning)}>
+                  {!dirty && data.storageWarning ? 'Retry settings save' : 'Save settings'}
                 </Button>
               </div>
             </Form>
           </section>
           <section className="panel padded">
             <h2>Country lookups</h2>
-            <Check
-              isSelected={geo ?? false}
-              isDisabled={geo === undefined || busy}
-              onChange={async (enabled) => {
-                if (busyRef.current) return;
-                busyRef.current = true;
-                setBusy(true);
-                setError('');
-                try {
-                  await api('/api/geolocation', 'PUT', { enabled });
-                  setGeo(enabled);
-                  setMessage('Country lookup preference saved.');
-                } catch (e) {
-                  setError((e as Error).message);
-                } finally {
-                  busyRef.current = false;
-                  setBusy(false);
-                }
-              }}
-            >
-              Send selected public client IPs to ipwho.is for country lookup
-            </Check>
-          </section>
-          <section className="panel padded">
-            <h2>Blocked IPs</h2>
-            <p>Blocks apply to all public services. Existing streams are not disconnected.</p>
-            <Form
-              onSubmit={async (event) => {
-                event.preventDefault();
-                if (busyRef.current) return;
-                busyRef.current = true;
-                setBusy(true);
-                setError('');
-                try {
-                  await api('/api/blocks', 'PUT', { ip: newBlock.trim(), blocked: true });
-                  setBlocks((await api<{ ips: string[] }>('/api/blocks')).ips);
-                  setNewBlock('');
-                } catch (e) {
-                  setError((e as Error).message);
-                } finally {
-                  busyRef.current = false;
-                  setBusy(false);
-                }
-              }}
-            >
-              <Field
-                label="IP address or range"
-                description="For example 203.0.113.9, 198.51.100.0/24, or 2001:db8:1:2::/64. An IPv6 client usually controls a whole /64."
-                isRequired
-                isDisabled={busy}
-                value={newBlock}
-                onChange={setNewBlock}
-              />
-              <div className="actions">
-                <Button type="submit" className="secondary" isDisabled={busy}>
-                  Block
-                </Button>
-              </div>
-            </Form>
-            {blocksError && (
-              <p role="alert">
-                Blocked IP status unavailable: {blocksError}.{' '}
-                {blocks
-                  ? 'Displayed list may be outdated.'
-                  : 'The block list has not been verified.'}
+            {geo ? (
+              <Check isSelected={geo.enabled} isDisabled={busy} onChange={saveGeo}>
+                Send selected public client IPs to ipwho.is for country lookup
+              </Check>
+            ) : geoError ? (
+              <p role="alert">Country lookup preference unknown.</p>
+            ) : (
+              <p role="status">Checking country lookup preference…</p>
+            )}
+            {geoError && (
+              <p className="error" role="alert">
+                {geoError}
               </p>
             )}
-            {blocks === undefined ? (
-              !blocksError && <p role="status">Loading blocked IPs…</p>
-            ) : blocks.length ? (
-              <table aria-label="Blocked IPs">
-                <thead>
-                  <tr>
-                    <th>Client IP</th>
-                    <th>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {blocks.map((ip) => (
-                    <tr key={ip}>
-                      <td>
-                        <code>{ip}</code>
-                      </td>
-                      <td>
-                        <Button
-                          className="secondary"
-                          isDisabled={busy}
-                          onPress={async () => {
-                            if (busyRef.current) return;
-                            busyRef.current = true;
-                            setBusy(true);
-                            setError('');
-                            try {
-                              await api('/api/blocks', 'PUT', { ip, blocked: false });
-                              setBlocks((prev) => prev?.filter((v) => v !== ip));
-                            } catch (e) {
-                              setError((e as Error).message);
-                            } finally {
-                              busyRef.current = false;
-                              setBusy(false);
-                            }
-                          }}
-                        >
-                          Unblock {ip}
-                        </Button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            ) : (
-              !blocksError && <p>No blocked IPs.</p>
+            {geo?.persisted === false && (
+              <>
+                <p className="error" role="alert">
+                  Country lookups are {geo.enabled ? 'on' : 'off'} now. This may change on restart.
+                </p>
+                <Button
+                  className="secondary"
+                  isDisabled={busy}
+                  onPress={() => saveGeo(geo.enabled)}
+                >
+                  Retry saving preference
+                </Button>
+              </>
+            )}
+            {!geo && geoError && (
+              <Button
+                className="secondary"
+                isDisabled={busy}
+                onPress={() => {
+                  setGeoError('');
+                  void readGeo();
+                }}
+              >
+                Retry lookup settings
+              </Button>
             )}
           </section>
+          {!loggedOut && <BlockSettings disabled={busy} />}
           <section className="panel padded">
             <h2>Tailscale</h2>
             <Status
@@ -424,68 +380,85 @@ export function Settings() {
         </>
       )}
       {loggedOut && <LoggedOut />}
-      {confirmLockout && (
+      {review && data && (
         <Popup
-          title="Remove your administrator access?"
+          title={
+            review.https
+              ? data.settings.acceptTerms
+                ? 'Restore public HTTPS?'
+                : 'Block public HTTPS?'
+              : removesAccess
+                ? 'Remove your administrator access?'
+                : 'Allow all untagged tailnet users?'
+          }
           onClose={() => {
-            if (!busy) setConfirmLockout(false);
+            if (!busy) setReview(undefined);
           }}
           blocking={busy}
         >
-          <p>
-            You will lose dashboard access immediately. Another allowed administrator must restore
-            it, or you must run administrator recovery on the host.
-          </p>
-          {error && <p role="alert">{error}</p>}
+          {review.https && (
+            <>
+              <p>
+                {data.settings.acceptTerms
+                  ? "Accepting the Let's Encrypt agreement may make all enabled services public again."
+                  : 'Withdrawing consent blocks new HTTPS requests to every service, even with a valid certificate. Existing streams may continue.'}
+              </p>
+              {review.https.routes.length ? (
+                <ul aria-label="Enabled services">
+                  {review.https.routes.map((route) => (
+                    <li key={route.domain}>
+                      <strong>{route.domain}</strong>
+                      {!route.peerID
+                        ? ' · No device selected'
+                        : route.basicAuth
+                          ? ' · Basic authentication'
+                          : ' · No gateway authentication'}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p>No services are enabled.</p>
+              )}
+            </>
+          )}
+          {removesAccess && (
+            <p>
+              You will lose dashboard access immediately. Another allowed administrator must restore
+              it, or you must run administrator recovery on the host.
+            </p>
+          )}
+          {changesToOpenAccess && (
+            <p>
+              An empty administrator list allows any untagged user on your tailnet to access the
+              dashboard.
+            </p>
+          )}
+          {error && (
+            <p className="error" role="alert">
+              {error}
+            </p>
+          )}
           <div className="actions">
-            <Button
-              className="secondary"
-              isDisabled={busy}
-              onPress={() => setConfirmLockout(false)}
-            >
+            <Button className="secondary" isDisabled={busy} onPress={() => setReview(undefined)}>
               Cancel
             </Button>
-            <Button
-              className="danger"
-              isDisabled={busy}
-              onPress={() => {
-                void saveSettings(true);
-              }}
-            >
-              Save and remove my access
-            </Button>
-          </div>
-        </Popup>
-      )}
-      {confirmOpenAccess && (
-        <Popup
-          title="Allow all untagged tailnet users?"
-          onClose={() => {
-            if (!busy) setConfirmOpenAccess(false);
-          }}
-          blocking={busy}
-        >
-          <p>
-            An empty administrator list allows any untagged user on your tailnet to access the
-            dashboard.
-          </p>
-          <div className="actions">
-            <Button
-              className="secondary"
-              isDisabled={busy}
-              onPress={() => setConfirmOpenAccess(false)}
-            >
-              Cancel
-            </Button>
-            <Button
-              className="danger"
-              isDisabled={busy}
-              onPress={() => {
-                void saveSettings(true);
-              }}
-            >
-              Allow access and save
-            </Button>
+            {review.https && error ? (
+              <Button isDisabled={busy} onPress={() => saveSettings()}>
+                Review services again
+              </Button>
+            ) : (
+              <Button className="danger" isDisabled={busy} onPress={() => saveSettings(review)}>
+                {review.https
+                  ? removesAccess || changesToOpenAccess
+                    ? 'Apply HTTPS and access changes'
+                    : data.settings.acceptTerms
+                      ? 'Restore public HTTPS'
+                      : 'Block public HTTPS'
+                  : removesAccess
+                    ? 'Save and remove my access'
+                    : 'Allow access and save'}
+              </Button>
+            )}
           </div>
         </Popup>
       )}

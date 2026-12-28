@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"ts-egress/internal/gateway"
+	"ts-egress/internal/statefile"
 )
 
 type Settings struct {
@@ -48,6 +49,7 @@ type diskSettings struct {
 	AdminIDs     map[string]int64 `json:"adminIDs,omitempty"`
 }
 type Store struct {
+	writer   statefile.Writer
 	mu       sync.RWMutex
 	path     string
 	value    Settings
@@ -88,11 +90,15 @@ func (s *Store) Revision() uint64 {
 	return s.revision
 }
 func (s *Store) Snapshot() (Settings, uint64) {
+	v, rev, _ := s.snapshot()
+	return v, rev
+}
+func (s *Store) snapshot() (Settings, uint64, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	v := s.value
 	v.Admins = append([]string{}, v.Admins...)
-	return v, s.revision
+	return v, s.revision, s.writer.Uncertain()
 }
 func (s *Store) Get() Settings {
 	s.mu.RLock()
@@ -106,39 +112,12 @@ func (s *Store) write(v Settings) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(s.path), ".settings-*")
-	if err != nil {
-		return err
+	err = s.writer.Replace(s.path, b)
+	if statefile.Applied(err) {
+		s.value = v
+		s.revision++
 	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), s.path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(s.path))
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	if err := dir.Close(); err != nil {
-		return err
-	}
-	s.value = v
-	s.revision++
-	return nil
+	return err
 }
 func (s *Store) Claim(password string) error {
 	if len(password) < 12 || len(password) > 72 {
@@ -174,10 +153,10 @@ func (s *Store) ChangePassword(current, next string) error {
 	v.PasswordHash = string(hash)
 	return s.write(v)
 }
-func (s *Store) RecoverAdmin(next string, admins []string) error {
-	if len(next) < 12 || len(next) > 72 {
-		return errors.New("password must be 12–72 bytes")
-	}
+
+// NormalizeAdmins trims logins in place and validates each entry. Both
+// offline recovery and the dashboard use the same administrator limits.
+func NormalizeAdmins(admins []string) error {
 	if len(admins) > 50 {
 		return errors.New("too many administrators")
 	}
@@ -186,6 +165,19 @@ func (s *Store) RecoverAdmin(next string, admins []string) error {
 		if admins[i] == "" || len(admins[i]) > 254 {
 			return errors.New("invalid administrator login")
 		}
+	}
+	return nil
+}
+
+func (s *Store) RecoverAdmin(next string, admins []string) error {
+	if len(next) < 12 || len(next) > 72 {
+		return errors.New("password must be 12–72 bytes")
+	}
+	if admins != nil && len(admins) == 0 {
+		return errors.New("replacement administrator list cannot be empty")
+	}
+	if err := NormalizeAdmins(admins); err != nil {
+		return err
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(next), bcrypt.DefaultCost)
 	if err != nil {
@@ -226,14 +218,8 @@ func (s *Store) UpdateAtRevision(v Settings, revision uint64, check bool) error 
 	if s.value.Connect && v.Email != s.value.Email {
 		return errors.New("initial ACME registration email cannot change after connection setup; existing account contacts must be updated with the certificate authority")
 	}
-	if len(v.Admins) > 50 {
-		return errors.New("too many administrators")
-	}
-	for i, a := range v.Admins {
-		v.Admins[i] = strings.TrimSpace(a)
-		if v.Admins[i] == "" || len(a) > 254 {
-			return errors.New("invalid administrator login")
-		}
+	if err := NormalizeAdmins(v.Admins); err != nil {
+		return err
 	}
 	if len(v.Admins) > 0 {
 		v.OpenAccess = false

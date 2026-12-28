@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Button } from 'react-aria-components';
 import { api, type Activity } from './api';
-import { Confirm, TableCell } from './components';
+import { TableCell } from './components';
+import { useBlockView } from './Blocks';
 
 export function bytes(n = 0) {
   if (n < 1024) return `${n} B`;
@@ -9,40 +10,30 @@ export function bytes(n = 0) {
   return `${(n / 1024 ** i).toFixed(1)} ${['B', 'KiB', 'MiB', 'GiB', 'TiB'][i]}`;
 }
 export function ClientDetails({ domain }: { domain: string }) {
-  const [data, setData] = useState<Activity>();
-  const [error, setError] = useState('');
   const [page, setPage] = useState(0);
   const [sort, setSort] = useState('traffic');
   const [geolocation, setGeolocation] = useState(false);
-  const [geoAllowed, setGeoAllowed] = useState(false);
-  useEffect(() => {
-    api<{ enabled: boolean }>('/api/geolocation')
-      .then((value) => setGeoAllowed(value.enabled))
-      .catch(() => setGeoAllowed(false));
-  }, []);
+  const [geo, setGeo] = useState<{ enabled: boolean; persisted: boolean }>();
+  const geoAllowed = geo?.enabled;
+  const [geoFailed, setGeoFailed] = useState(false);
+  const [geoAttempt, setGeoAttempt] = useState(0);
   useEffect(() => {
     let active = true;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      try {
-        const next = await api<Activity>(
-          `/api/activity?domain=${encodeURIComponent(domain)}${geolocation && geoAllowed ? '&geolocation=enabled' : ''}`,
-        );
-        if (active) {
-          setData((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-          setError('');
-        }
-      } catch (e) {
-        if (active) setError((e as Error).message);
-      }
-      if (active) timer = setTimeout(poll, 5000);
-    }
-    void poll();
+    api<{ enabled: boolean; persisted: boolean }>('/api/geolocation')
+      .then((value) => {
+        if (active) setGeo(value);
+      })
+      .catch(() => {
+        if (active) setGeoFailed(true);
+      });
     return () => {
       active = false;
-      clearTimeout(timer);
     };
-  }, [domain, geolocation, geoAllowed]);
+  }, [geoAttempt]);
+  const view = useBlockView<Activity>(
+    `/api/activity?domain=${encodeURIComponent(domain)}${geolocation && geoAllowed ? '&geolocation=enabled' : ''}`,
+  );
+  const { data } = view;
   const clients = [...(data?.activity.clients ?? [])].sort((a, b) =>
     sort === 'ip'
       ? a.ip.localeCompare(b.ip)
@@ -65,9 +56,32 @@ export function ClientDetails({ domain }: { domain: string }) {
             disabled={!geoAllowed}
             onChange={(event) => setGeolocation(event.target.checked)}
           />
-          {geoAllowed ? 'Look up public IP countries' : 'Country lookups disabled'}
+          {geoFailed
+            ? 'Country lookup preference unavailable'
+            : geoAllowed === undefined
+              ? 'Checking country lookup preference…'
+              : geoAllowed
+                ? 'Look up public IP countries'
+                : 'Country lookups disabled'}
         </label>
-        {!geoAllowed && <a href="/settings">Enable in Settings</a>}
+        {geoFailed && (
+          <Button
+            className="secondary"
+            onPress={() => {
+              setGeoFailed(false);
+              setGeoAttempt((prev) => prev + 1);
+            }}
+          >
+            Retry
+          </Button>
+        )}
+        {geo?.persisted === false ? (
+          <span role="alert">
+            This preference may change on restart. <a href="/settings">Review in Settings</a>
+          </span>
+        ) : (
+          geoAllowed === false && <a href="/settings">Enable in Settings</a>
+        )}
         <label>
           Sort by{' '}
           <select
@@ -93,9 +107,20 @@ export function ClientDetails({ domain }: { domain: string }) {
           </select>
         </label>
       </div>
-      {error && <p role="alert">{error}</p>}
+      {view.pollError && (
+        <p role="alert">
+          {view.pollError} {data && 'Displayed activity may be outdated.'}
+        </p>
+      )}
+      {view.error && view.error !== data?.blockStorageWarning && <p role="alert">{view.error}</p>}
+      {data?.blockStorageWarning && (
+        <p role="alert">
+          {data.blockStorageWarning} <a href="/settings">Review blocked IPs</a>
+        </p>
+      )}
+      {view.dialog}
       {!data ? (
-        <p role="status">Loading activity…</p>
+        !view.pollError && <p role="status">Loading activity…</p>
       ) : (
         <>
           <div className="table-wrap">
@@ -168,28 +193,23 @@ export function ClientDetails({ domain }: { domain: string }) {
                       {data.blockingAvailable &&
                         !data.blockedRanges?.[client.ip] &&
                         !client.ip.startsWith('Other /') && (
-                          <Confirm
-                            destructive={!data.blockedIPs?.includes(client.ip)}
-                            label={data.blockedIPs?.includes(client.ip) ? 'Unblock IP' : 'Block IP'}
-                            title={`${data.blockedIPs?.includes(client.ip) ? 'Unblock' : 'Block'} ${client.ip}?`}
-                            onConfirm={async () => {
-                              const blocked = !data.blockedIPs?.includes(client.ip);
-                              await api('/api/blocks', 'PUT', { ip: client.ip, blocked });
-                              setData((prev) =>
-                                prev
-                                  ? {
-                                      ...prev,
-                                      blockedIPs: blocked
-                                        ? [...(prev.blockedIPs ?? []), client.ip]
-                                        : (prev.blockedIPs ?? []).filter((ip) => ip !== client.ip),
-                                    }
-                                  : prev,
-                              );
+                          <Button
+                            className={
+                              data.blockedIPs?.includes(client.ip) ? 'secondary' : 'danger'
+                            }
+                            isDisabled={view.disabled}
+                            onPress={() => {
+                              if (data.blocksRevision === undefined) return;
+                              view.setError('');
+                              view.review({
+                                ip: client.ip,
+                                blocked: !data.blockedIPs?.includes(client.ip),
+                                revision: data.blocksRevision,
+                              });
                             }}
                           >
-                            This changes access to all public services for this IP. Shared IPs may
-                            represent multiple users. Existing streams may continue.
-                          </Confirm>
+                            {data.blockedIPs?.includes(client.ip) ? 'Unblock IP' : 'Block IP'}
+                          </Button>
                         )}
                     </TableCell>
                   </tr>

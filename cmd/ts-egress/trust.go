@@ -29,6 +29,16 @@ func (rt *runtime) trusted(st *ipnstate.Status) bool {
 	return running(st) && st.CurrentTailnet.StableID != "" && string(st.CurrentTailnet.StableID) == rt.store.Get().TailnetID
 }
 
+// Keep a mismatched node available for local sign-in, without authorizing it
+// to serve the private dashboard or use the configured backends.
+func (rt *runtime) wrongTailnet(st *ipnstate.Status) bool {
+	if st == nil || st.CurrentTailnet == nil || st.CurrentTailnet.StableID == "" {
+		return false
+	}
+	want := rt.store.Get().TailnetID
+	return want != "" && string(st.CurrentTailnet.StableID) != want
+}
+
 // Only direct members of our MagicDNS namespace are eligible. Shared nodes
 // can be reachable without belonging to the gateway's tailnet.
 func localName(name, suffix string) bool {
@@ -98,9 +108,21 @@ func adminLogin(settings setup.Settings, suffix string, node *tailcfg.Node, prof
 // connections can otherwise outlive the network identity they were opened on.
 type peerConn struct {
 	net.Conn
-	rt     *runtime
-	id, ip string
-	once   sync.Once
+	rt           *runtime
+	id, host, ip string
+	once         sync.Once
+}
+
+func peerNameMatches(host, name string) bool {
+	full := strings.TrimSuffix(name, ".")
+	short, _, _ := strings.Cut(full, ".")
+	return host != "" && (strings.EqualFold(host, full) || strings.EqualFold(host, short))
+}
+
+// Literal-IP routes depend on the address and device identity alone. DNS
+// routes additionally require the original configured name to remain valid.
+func matchesDestination(host, ip, name string) bool {
+	return host == ip || peerNameMatches(host, name)
 }
 
 func (c *peerConn) Close() error {
@@ -115,10 +137,10 @@ func (c *peerConn) Close() error {
 }
 
 func (rt *runtime) retireConnections(peers []setup.Peer) {
-	valid := map[string]string{}
+	valid := map[string]setup.Peer{}
 	for _, p := range peers {
 		for _, ip := range p.IPs {
-			valid[ip] = p.ID
+			valid[ip] = p
 		}
 	}
 	rt.mu.Lock()
@@ -127,7 +149,7 @@ func (rt *runtime) retireConnections(peers []setup.Peer) {
 	}
 	var obsolete []*peerConn
 	for c := range rt.conns {
-		if valid[c.ip] != c.id {
+		if p, ok := valid[c.ip]; !ok || p.ID != c.id || !matchesDestination(c.host, c.ip, p.Name) {
 			obsolete = append(obsolete, c)
 		}
 	}
@@ -139,7 +161,7 @@ func (rt *runtime) retireConnections(peers []setup.Peer) {
 
 // Verify the socket is sourced from tsnet and the destination still belongs
 // to the selected device after Dial, before sending HTTP or TLS bytes.
-func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id string, dst netip.AddrPort) (net.Conn, error) {
+func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id, host string, dst netip.AddrPort) (net.Conn, error) {
 	local, ok := conn.LocalAddr().(*net.TCPAddr)
 	remote, remoteOK := conn.RemoteAddr().(*net.TCPAddr)
 	_, hostSocket := conn.(*net.TCPConn)
@@ -148,8 +170,10 @@ func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id st
 		conn.Close()
 		return nil, errors.New("cannot verify Tailscale connection")
 	}
+	ip := dst.Addr().String()
 	for _, p := range st.Peer {
-		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id || !slices.Contains(p.TailscaleIPs, dst.Addr()) {
+		if !eligiblePeer(p, st.CurrentTailnet.MagicDNSSuffix) || string(p.ID) != id ||
+			!slices.Contains(p.TailscaleIPs, dst.Addr()) || !matchesDestination(host, ip, p.DNSName) {
 			continue
 		}
 		rt.mu.Lock()
@@ -157,7 +181,7 @@ func (rt *runtime) track(conn net.Conn, st *ipnstate.Status, epoch uint64, id st
 			rt.mu.Unlock()
 			break
 		}
-		c := &peerConn{Conn: conn, rt: rt, id: id, ip: dst.Addr().String()}
+		c := &peerConn{Conn: conn, rt: rt, id: id, host: host, ip: ip}
 		if rt.conns == nil {
 			rt.conns = map[*peerConn]bool{}
 		}

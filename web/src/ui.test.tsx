@@ -333,41 +333,44 @@ describe('React Aria interfaces', () => {
     );
   });
   it('ranks clients by total traffic and confirms gateway-wide blocking', async () => {
-    const fetchMock = vi.fn(async (input: string, init?: RequestInit) =>
-      init?.method === 'PUT'
-        ? response(null, 204)
-        : input === '/api/geolocation'
-          ? response({ enabled: false })
-          : response({
-              activity: {
-                requests: 101,
-                received: 100,
-                sent: 1000,
-                errors: 0,
-                clients: [
-                  {
-                    ip: '1.1.1.1',
-                    requests: 100,
-                    received: 10,
-                    sent: 10,
-                    errors: 0,
-                    lastSeen: 1700000000,
-                  },
-                  {
-                    ip: '8.8.8.8',
-                    requests: 1,
-                    received: 90,
-                    sent: 990,
-                    errors: 0,
-                    lastSeen: 1700000000,
-                  },
-                ],
-              },
-              countries: {},
-              blockingAvailable: true,
-              blockedIPs: [],
-            }),
-    );
+    let blocked = false;
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      if (init?.method === 'PUT') {
+        blocked = true;
+        return response(null, 204);
+      }
+      if (input === '/api/geolocation') return response({ enabled: false });
+      return response({
+        activity: {
+          requests: 101,
+          received: 100,
+          sent: 1000,
+          errors: 0,
+          clients: [
+            {
+              ip: '1.1.1.1',
+              requests: 100,
+              received: 10,
+              sent: 10,
+              errors: 0,
+              lastSeen: 1700000000,
+            },
+            {
+              ip: '8.8.8.8',
+              requests: 1,
+              received: 90,
+              sent: 990,
+              errors: 0,
+              lastSeen: 1700000000,
+            },
+          ],
+        },
+        countries: {},
+        blockingAvailable: true,
+        blocksRevision: blocked ? 5 : 4,
+        blockedIPs: blocked ? ['8.8.8.8'] : [],
+      });
+    });
     vi.stubGlobal('fetch', fetchMock);
     render(<ClientDetails domain="app.example.com" />);
     await screen.findByText('8.8.8.8');
@@ -382,12 +385,13 @@ describe('React Aria interfaces', () => {
     const user = userEvent.setup();
     await user.click(screen.getAllByRole('button', { name: 'Block IP' })[0]);
     await screen.findByRole('alertdialog', { name: 'Block 8.8.8.8?' });
-    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    await user.click(screen.getByRole('button', { name: 'Block IP' }));
     await waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
         '/api/blocks',
         expect.objectContaining({
           method: 'PUT',
+          headers: expect.objectContaining({ 'If-Match': '4' }),
           body: JSON.stringify({ ip: '8.8.8.8', blocked: true }),
         }),
       ),
@@ -508,47 +512,20 @@ describe('React Aria interfaces', () => {
     );
     expect(assign).not.toHaveBeenCalled();
   });
-  it('publishes with the revision from the freshly fetched route list', async () => {
-    let revision = 1;
-    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
-      if (input === '/api/setup/session')
-        return response({ claimed: true, authenticated: true, tailnet: true });
-      if (input === '/api/routes') return response(null, 204);
-      if (input === '/api/status') return response({ routes: [], revision });
-      if (input === '/api/geolocation') return response({ enabled: false });
-      return response({
-        settings: {
-          hostname: 'ts-egress',
-          admins: [],
-          email: 'you@example.com',
-          acceptTerms: true,
-          connect: true,
-        },
-        settingsRevision: 1,
-        tailnet: {
-          state: 'connected',
-          adminURL: 'https://egress.tail.ts.net',
-          magicDNS: true,
-          https: true,
-          peers: [{ name: 'server', ips: ['100.100.1.2'], online: true }],
-        },
-      });
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    render(<Setup />);
-    const user = userEvent.setup();
-    await user.click(await screen.findByRole('button', { name: 'Continue →' }));
-    await user.selectOptions(screen.getByLabelText('Tailnet device'), 'server');
-    await user.type(screen.getByLabelText('Public domain'), 'new.example.com');
-    revision = 7;
-    await user.click(screen.getByRole('button', { name: 'Publish & finish →' }));
-    await user.click(screen.getByRole('button', { name: 'Confirm' }));
-    await waitFor(() =>
-      expect(fetchMock).toHaveBeenCalledWith(
-        '/api/routes',
-        expect.objectContaining({ headers: expect.objectContaining({ 'If-Match': '7' }) }),
-      ),
+  it('keeps the service editor on the private dashboard only', async () => {
+    const fetcher = vi.fn(async (url: string) =>
+      url === '/api/setup/session'
+        ? response({ claimed: true, authenticated: true, tailnet: true })
+        : response(null, 403),
     );
+    vi.stubGlobal('fetch', fetcher);
+    render(<Setup />);
+    expect(
+      (await screen.findByRole('link', { name: 'Open private dashboard' })).getAttribute('href'),
+    ).toBe('/dashboard');
+    expect(screen.queryByLabelText('Public domain')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it('keeps the editing revision when polling newer routes', async () => {
     let revision = 1;
@@ -630,62 +607,44 @@ describe('React Aria interfaces', () => {
       }),
     );
   });
-  it('shows one setup page at a time and leaves device refresh under user control', async () => {
-    const settings = {
-      hostname: 'ts-egress',
-      admins: ['you@example.com'],
-      email: 'you@example.com',
-      acceptTerms: true,
-      connect: true,
-    };
-    const fetchMock = vi.fn(async (input: string) =>
+  it('waits for the local console to seal before offering the private dashboard', async () => {
+    vi.useFakeTimers();
+    let sealed = false;
+    const fetcher = vi.fn(async (input: string) =>
       input === '/api/setup/session'
         ? response({ claimed: true, authenticated: true })
-        : input === '/api/status'
-          ? response({ routes: [], revision: 1 })
-          : response({
-              settings,
-              tailnet: {
-                state: 'connected',
-                adminURL: 'https://egress.tail.ts.net',
-                magicDNS: true,
-                https: true,
-                peers: [
-                  {
-                    name: 'server.tail.ts.net',
-                    ips: ['100.100.1.2'],
-                    online: true,
-                  },
-                  {
-                    name: 'other.tail.ts.net',
-                    ips: ['100.100.1.3'],
-                    online: true,
-                  },
-                ],
-              },
-            }),
+        : response({
+            settings: {
+              hostname: 'ts-egress',
+              admins: [],
+              email: 'you@example.com',
+              acceptTerms: true,
+              connect: true,
+              tailnetOnly: sealed,
+            },
+            tailnet: {
+              state: 'connected',
+              magicDNS: true,
+              https: true,
+              adminURL: 'https://egress.tail.ts.net',
+              peers: [],
+            },
+          }),
     );
-    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('fetch', fetcher);
     render(<Setup />);
-    const user = userEvent.setup();
-    await screen.findByRole('heading', { name: '2. Connect to Tailscale' });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByRole('heading', { name: '2. Connect to Tailscale' })).toBeTruthy();
     expect(screen.queryByLabelText('Public domain')).toBeNull();
-    await user.click(screen.getByRole('button', { name: 'Continue →' }));
-    await screen.findByRole('heading', { name: '3. Publish a service' });
-    expect(screen.queryByRole('heading', { name: '2. Connect to Tailscale' })).toBeNull();
-    await user.selectOptions(screen.getByLabelText('Tailnet device'), 'server.tail.ts.net');
-    await user.type(screen.getByLabelText('Public domain'), 'app.example.com');
-    await user.click(screen.getByRole('button', { name: 'Refresh devices' }));
-    await waitFor(() =>
-      expect((screen.getByLabelText('Tailnet device') as HTMLSelectElement).value).toBe(
-        'server.tail.ts.net',
-      ),
-    );
-    expect((screen.getByLabelText('Public domain') as HTMLInputElement).value).toBe(
-      'app.example.com',
-    );
-    await user.click(screen.getByRole('button', { name: '← Back' }));
-    await screen.findByRole('heading', { name: '2. Connect to Tailscale' });
+    expect(screen.queryByRole('link', { name: 'Open private dashboard' })).toBeNull();
+    sealed = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3000);
+    });
+    expect(screen.getByRole('link', { name: 'Open private dashboard' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '← Back' })).toBeNull();
   });
   it('supports keyboard route controls and accessible confirmation', async () => {
     const fetchMock = vi.fn(async (_input: string, init?: RequestInit) =>
@@ -870,46 +829,12 @@ describe('React Aria interfaces', () => {
     await screen.findByRole('alertdialog', {
       name: 'Tailscale authentication required',
     });
-    expect(screen.getByRole('link', { name: 'Back to setup →' }).getAttribute('href')).toBe(
-      '/setup?step=2',
-    );
+    expect(screen.getByText('http://127.0.0.1:8080')).toBeTruthy();
+    expect(screen.getByText('ssh -L 8080:127.0.0.1:8080 user@host')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Back to setup →' })).toBeNull();
   });
-  it('skips publishing when a service already exists', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (input: string) =>
-        input === '/api/setup/session'
-          ? response({ claimed: true, authenticated: true, tailnet: true })
-          : input === '/api/status'
-            ? response({ routes: [{ domain: 'app.example.com' }], revision: 1 })
-            : response({
-                settings: {
-                  hostname: 'ts-egress',
-                  admins: ['you@example.com'],
-                  email: 'you@example.com',
-                  acceptTerms: true,
-                  connect: true,
-                },
-                tailnet: {
-                  state: 'connected',
-                  magicDNS: true,
-                  https: true,
-                  adminURL: 'https://egress.tail.ts.net',
-                  peers: [],
-                },
-              }),
-      ),
-    );
-    render(<Setup />);
-    await screen.findByRole('heading', { name: 'Service configured' });
-    expect(screen.queryByRole('heading', { name: '3. Publish a service' })).toBeNull();
-    expect(screen.queryByText(/Publish/)).toBeNull();
-    expect(screen.getByRole('button', { name: 'Services' })).toBeTruthy();
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Gateway settings' }));
-    await screen.findByRole('heading', { name: '1. Configure this gateway' });
-    expect(screen.getByLabelText('Tailscale administrators')).toBeTruthy();
-  });
-  it('hands the sealed local console off to the private dashboard', async () => {
+
+  it('keeps local sign-out and an explicit link to the private dashboard', async () => {
     const assign = vi.fn();
     vi.stubGlobal('location', { ...window.location, search: '', assign });
     const fetchMock = vi.fn(async (input: string) =>
@@ -935,9 +860,20 @@ describe('React Aria interfaces', () => {
     );
     vi.stubGlobal('fetch', fetchMock);
     render(<Setup />);
-    await screen.findByRole('heading', { name: '2. Connect to Tailscale' });
-    await screen.findByText(/Opening the private dashboard/);
-    await waitFor(() => expect(assign).toHaveBeenCalledWith('https://egress.tail.ts.net/'));
+    await screen.findByRole('heading', { name: 'Tailscale connection' });
+    expect(screen.getByText('https://egress.tail.ts.net/')).toBeTruthy();
+    const dashboard = screen.getByRole('link', { name: 'Open private dashboard' });
+    expect(dashboard.getAttribute('href')).toBe('https://egress.tail.ts.net/');
+    expect(dashboard.getAttribute('target')).toBe('_blank');
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Log out of Tailscale' })).toBeNull();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Sign out' }));
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/setup/logout',
+      expect.objectContaining({ method: 'POST' }),
+    );
+    await screen.findByRole('heading', { name: 'Sign in' });
+    expect(screen.queryByText('https://egress.tail.ts.net/')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Publish & finish →' })).toBeNull();
     expect(fetchMock.mock.calls.some((c) => c[0] === '/api/status')).toBe(false);
   });
@@ -972,15 +908,10 @@ describe('React Aria interfaces', () => {
     vi.stubGlobal('fetch', fetchMock);
     render(<Setup />);
     const user = userEvent.setup();
-    await screen.findByRole('heading', { name: '2. Connect to Tailscale' });
+    await screen.findByRole('heading', { name: 'Tailscale connection' });
     expect(screen.getByText(/Signed out of Tailscale/)).toBeTruthy();
-    expect(
-      (
-        screen.getByRole('button', {
-          name: 'Open private dashboard',
-        }) as HTMLButtonElement
-      ).disabled,
-    ).toBe(true);
+    expect(screen.queryByRole('link', { name: 'Open private dashboard' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Sign out' })).toBeTruthy();
     await user.click(screen.getByRole('button', { name: 'Sign in to Tailscale ↗' }));
     const link = await screen.findByRole('link', { name: 'Authorize on Tailscale ↗' });
     expect(link.getAttribute('href')).toBe('https://login.tailscale.com/a/xyz');
@@ -990,37 +921,35 @@ describe('React Aria interfaces', () => {
       expect.objectContaining({ method: 'POST' }),
     );
   });
-  it('offers Tailscale logout only in a connected tailnet session', async () => {
+  it('offers Tailscale logout in private Settings', async () => {
     const fetchMock = vi.fn(async (input: string) =>
-      input === '/api/setup/session'
-        ? response({ claimed: true, authenticated: true, tailnet: true })
-        : input === '/api/status'
-          ? response({ routes: [] })
+      input === '/api/setup/tailscale/logout'
+        ? response(null, 202)
+        : input === '/api/blocks'
+          ? response({ ips: [] })
           : input === '/api/geolocation'
-            ? response({ enabled: false })
-            : input === '/api/setup/tailscale/logout'
-              ? response(null, 204)
-              : response({
-                  settings: {
-                    hostname: 'ts-egress',
-                    admins: ['you@example.com'],
-                    email: 'you@example.com',
-                    acceptTerms: true,
-                    connect: true,
-                  },
-                  tailnet: {
-                    state: 'connected',
-                    magicDNS: true,
-                    https: true,
-                    adminURL: 'https://egress.tail.ts.net',
-                    peers: [],
-                  },
-                }),
+            ? response({ enabled: false, persisted: true })
+            : response({
+                settings: {
+                  hostname: 'ts-egress',
+                  admins: ['you@example.com'],
+                  email: 'you@example.com',
+                  acceptTerms: true,
+                  connect: true,
+                  tailnetOnly: true,
+                },
+                tailnet: {
+                  state: 'connected',
+                  magicDNS: true,
+                  https: true,
+                  adminURL: 'https://egress.tail.ts.net',
+                  peers: [],
+                },
+              }),
     );
     vi.stubGlobal('fetch', fetchMock);
-    render(<Setup />);
+    render(<Settings />);
     const user = userEvent.setup();
-    await screen.findByRole('heading', { name: '2. Connect to Tailscale' });
     const trigger = await screen.findByRole('button', {
       name: 'Log out of Tailscale',
     });

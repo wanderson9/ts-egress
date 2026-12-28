@@ -5,15 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"golang.org/x/crypto/bcrypt"
 	"net"
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+	"ts-egress/internal/statefile"
 )
 
 type Route struct {
@@ -138,8 +139,12 @@ func Load(path string) ([]Route, error) {
 	return routes, nil
 }
 
-// Save replaces the configuration atomically; a failed write never changes live routing.
+// Save replaces the configuration atomically. statefile.ErrDurability means the file was replaced.
 func Save(path string, routes []Route) error {
+	var writer statefile.Writer
+	return saveRoutes(&writer, path, routes)
+}
+func saveRoutes(writer *statefile.Writer, path string, routes []Route) error {
 	if err := Validate(routes); err != nil {
 		return err
 	}
@@ -151,34 +156,7 @@ func Save(path string, routes []Route) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".routes-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
+	return writer.Replace(path, b)
 }
 
 // PersistedRoutes returns an isolated configuration with password verifiers, never plaintext.

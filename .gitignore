@@ -20,6 +20,7 @@ CLAUDE.md
 # Local backups, enrollment and custom state directories.
 /backup/
 *.tgz
+*.tgz.manifest.json
 *.tar.gz
 .env
 .env.*
@@ -34,6 +35,10 @@ geo-quota.json
 .routes-*
 .blocks-*
 .geo-*
+.settings.json-*
+.routes.json-*
+.blocked-ips.json-*
+.geo-quota.json-*
 tailscale/
 certs/
 *.key

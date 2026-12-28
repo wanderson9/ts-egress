@@ -61,7 +61,7 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 					resp, err = probeClient.Do(req)
 					if err == nil {
 						resp.Body.Close()
-						v.Detail = resp.Status
+						v.Detail = statusLabel(resp.StatusCode)
 						if resp.StatusCode < 500 {
 							v.State = "Online"
 						} else {
@@ -70,7 +70,7 @@ func (g *Gateway) checkBackends(ctx context.Context, client *http.Client) {
 					}
 				}
 				if err != nil {
-					v.Detail = err.Error()
+					v.Detail = backendDetail(err.Error())
 				}
 				stop()
 				cancel()

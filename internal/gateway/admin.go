@@ -9,11 +9,31 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"ts-egress/internal/statefile"
 	"ts-egress/internal/ui"
 )
 
 type Identity func(context.Context, string) (string, error)
 type adminAccessKey struct{}
+type routeReviewKey struct{}
+
+var ErrReviewRoutes = errors.New("review the current services before changing public HTTPS")
+
+// WithConfirmedPublicHTTPS keeps the reviewed route set stable during a settings
+// commit. Only hold configMu after decoding and validating the request.
+func WithConfirmedPublicHTTPS(r *http.Request, apply func() error) error {
+	g, _ := r.Context().Value(routeReviewKey{}).(*Gateway)
+	revision, err := strconv.ParseUint(r.Header.Get("X-Confirm-Public-HTTPS-Revision"), 10, 64)
+	if g == nil || err != nil {
+		return ErrReviewRoutes
+	}
+	g.configMu.Lock()
+	defer g.configMu.Unlock()
+	if revision != g.Revision() {
+		return ErrReviewRoutes
+	}
+	return apply()
+}
 
 // AdminIdentity is set only by the verified tailnet authorization wrapper.
 func AdminIdentity(ctx context.Context) string {
@@ -35,45 +55,21 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 	if settings != nil {
 		mux.Handle("GET /api/setup/", settings)
 		mux.Handle("POST /api/setup/", settings)
-		mux.Handle("PUT /api/setup/", settings)
+		mux.HandleFunc("PUT /api/setup/", func(w http.ResponseWriter, r *http.Request) {
+			settings.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routeReviewKey{}, g)))
+		})
 	}
 	// Old bookmarks must use the same service editor and access review.
 	mux.Handle("GET /setup", http.RedirectHandler("/dashboard", http.StatusSeeOther))
-	mux.HandleFunc("GET /api/blocks", func(w http.ResponseWriter, r *http.Request) {
-		if g.Blocks == nil {
-			http.Error(w, "IP blocking unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		json.NewEncoder(w).Encode(map[string]any{"ips": g.Blocks.List()})
-	})
-	mux.HandleFunc("PUT /api/blocks", func(w http.ResponseWriter, r *http.Request) {
-		if g.Blocks == nil {
-			http.Error(w, "IP blocking unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1024)
-		var body struct {
-			IP      string `json:"ip"`
-			Blocked *bool  `json:"blocked"`
-		}
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if dec.Decode(&body) != nil || body.Blocked == nil || dec.Decode(new(any)) != io.EOF {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
-		}
-		if err := g.Blocks.Set(body.IP, *body.Blocked); err != nil {
-			if errors.Is(err, ErrInvalidBlock) {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			http.Error(w, "could not save IP block: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	})
+	mux.HandleFunc("GET /api/blocks", g.handleBlocks)
+	mux.HandleFunc("POST /api/blocks/preview", g.handleBlocks)
+	mux.HandleFunc("POST /api/blocks/retry", g.handleBlocks)
+	mux.HandleFunc("PUT /api/blocks", g.handleBlocks)
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
+		g.configMu.Lock()
 		routes, revision := g.Configuration()
+		warning := ui.StorageWarning("Service changes", g.routeWriter.Uncertain())
+		g.configMu.Unlock()
 		for i := range routes {
 			routes[i].BasicAuthPassword = ""
 			routes[i].BasicAuth = routes[i].BasicAuthUser != ""
@@ -87,7 +83,7 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 			health = g.Health.Snapshot(routes)
 		}
 		w.Header().Set("ETag", `"`+strconv.FormatUint(revision, 10)+`"`)
-		json.NewEncoder(w).Encode(map[string]any{"routes": routes, "revision": revision, "requests": g.Requests.Load(), "failures": g.Failures.Load(), "sites": g.Activity.Summaries(), "health": health, "connection": connection})
+		json.NewEncoder(w).Encode(map[string]any{"routes": routes, "revision": revision, "requests": g.Requests.Load(), "failures": g.Failures.Load(), "sites": g.Activity.Summaries(), "health": health, "connection": connection, "storageWarning": warning})
 	})
 	mux.HandleFunc("POST /api/certificate/retry", func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
@@ -125,8 +121,8 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		if g.Geo != nil && g.Geo.Enabled() && r.URL.Query().Get("geolocation") == "enabled" {
 			countries = g.Geo.Countries(activity.Clients)
 		}
-		blocked, ranges := g.Blocks.activityBlocks(activity.Clients)
-		json.NewEncoder(w).Encode(map[string]any{"activity": activity, "countries": countries, "blockedIPs": blocked, "blockedRanges": ranges, "blockingAvailable": g.Blocks != nil})
+		blocked, ranges, revision, uncertain := g.Blocks.activityBlocks(activity.Clients)
+		json.NewEncoder(w).Encode(map[string]any{"activity": activity, "countries": countries, "blockedIPs": blocked, "blockedRanges": ranges, "blockingAvailable": g.Blocks != nil, "blocksRevision": revision, "blockStorageWarning": ui.StorageWarning("IP block change", uncertain)})
 	})
 	mux.HandleFunc("GET /api/geolocation", func(w http.ResponseWriter, r *http.Request) {
 		if g.Geo == nil {
@@ -134,7 +130,8 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]bool{"enabled": g.Geo.Enabled()})
+		enabled, persisted := g.Geo.preference()
+		_ = json.NewEncoder(w).Encode(map[string]bool{"enabled": enabled, "persisted": persisted})
 	})
 	mux.HandleFunc("PUT /api/geolocation", func(w http.ResponseWriter, r *http.Request) {
 		if g.Geo == nil {
@@ -152,7 +149,12 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 			return
 		}
 		if err := g.Geo.SetEnabled(*body.Enabled); err != nil {
-			http.Error(w, "could not persist geolocation preference", http.StatusInternalServerError)
+			if !*body.Enabled && !errors.Is(err, statefile.ErrDurability) {
+				slog.Error("save country lookup preference", "error", err)
+				http.Error(w, "Country lookups stopped for this run. Save again before restarting.", http.StatusInternalServerError)
+				return
+			}
+			ui.StorageError(w, "Country lookup preference", err)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -246,13 +248,15 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 			http.Error(w, "could not secure route credentials", http.StatusInternalServerError)
 			return
 		}
-		if err := Save(path, storedRoutes); err != nil {
-			slog.Error("save routes", "error", err)
-			http.Error(w, "could not persist routes", http.StatusInternalServerError)
+		err = saveRoutes(&g.routeWriter, path, storedRoutes)
+		if statefile.Applied(err) {
+			g.replace(storedRoutes)
+			slog.Info("routes updated", "actor", AdminIdentity(r.Context()), "count", len(routes))
+		}
+		if err != nil {
+			ui.StorageError(w, "Service changes", err)
 			return
 		}
-		g.replace(storedRoutes)
-		slog.Info("routes updated", "actor", AdminIdentity(r.Context()), "count", len(routes))
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +286,9 @@ func (g *Gateway) AdminWithHost(path string, target func() (host, origin string)
 		}
 		who, err := identify(r.Context(), r.RemoteAddr)
 		if err != nil || who == "" {
+			// Distinguish a rejected administrator from a forbidden operation
+			// so clients can discard privileged data on loss of access.
+			w.Header().Set("X-TS-Egress-Access", "denied")
 			http.Error(w, "not authorized", http.StatusForbidden)
 			return
 		}

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import { Button, Link } from 'react-aria-components';
-import { api, type Route, type Totals, type ServiceHealth } from './api';
+import { api, AppliedError, type Route, type Totals, type ServiceHealth } from './api';
 import { bytes, ClientDetails } from './Activity';
 import { Check, Confirm, Notice, TableCell } from './components';
 import { CertificateDialog, Reauthenticate, ServiceEditor } from './Dialogs';
@@ -10,8 +10,20 @@ type Status = {
   revision: number;
   sites?: Record<string, Totals>;
   health?: Record<string, ServiceHealth>;
-  connection?: { needsLogin: boolean };
+  connection?: { needsLogin?: boolean; acceptTerms?: boolean };
+  storageWarning?: string;
 };
+function matchesSaved(old: Route | undefined, route: Route) {
+  return (
+    old &&
+    old.upstream === route.upstream &&
+    old.peerID === route.peerID &&
+    old.enabled === route.enabled &&
+    old.basicAuthUser === route.basicAuthUser &&
+    !!old.basicAuth === !!route.basicAuth &&
+    !route.basicAuthPassword
+  );
+}
 // Summarize the same saved and draft routes used for the revision-checked write.
 // Never include a draft password in the dialog.
 function routeChanges(saved: Route[], draft: Route[]) {
@@ -21,16 +33,7 @@ function routeChanges(saved: Route[], draft: Route[]) {
   for (const route of draft) {
     const old = previous.get(route.domain);
     previous.delete(route.domain);
-    if (
-      old &&
-      old.upstream === route.upstream &&
-      old.peerID === route.peerID &&
-      old.enabled === route.enabled &&
-      old.basicAuthUser === route.basicAuthUser &&
-      !!old.basicAuth === !!route.basicAuth &&
-      !route.basicAuthPassword
-    )
-      continue;
+    if (matchesSaved(old, route)) continue;
     const removeAuth = !!old?.basicAuth && !route.basicAuth;
     const access = !route.enabled
       ? 'Disabled'
@@ -82,6 +85,11 @@ export function Dashboard() {
     [health, setHealth] = useState<Record<string, ServiceHealth>>({});
   const [savedRoutes, setSavedRoutes] = useState<Route[]>([]);
   const changes = routeChanges(savedRoutes, routes);
+  const changedDomains = new Set(changes.map((change) => change.domain));
+  const [observedRoutes, setObservedRoutes] = useState(new Map<string, Route>());
+  const [httpsBlocked, setHttpsBlocked] = useState(false);
+  const [storageWarning, setStorageWarning] = useState('');
+  const [readbackError, setReadbackError] = useState('');
   const dirty = changes.length > 0;
   const [loaded, setLoaded] = useState(false),
     [message, setMessage] = useState(''),
@@ -89,6 +97,7 @@ export function Dashboard() {
   const [revision, setRevision] = useState(0);
   const [saving, setSaving] = useState(false);
   const [loading, setLoading] = useState(false);
+  const locked = saving || loading || !!readbackError;
   const savingRef = useRef(false);
   const loadingRef = useRef(false);
   const requestEpoch = useRef(0);
@@ -103,8 +112,18 @@ export function Dashboard() {
   function accept(data: Status) {
     setSites(data.sites ?? {});
     setHealth(data.health ?? {});
+    setObservedRoutes(new Map(data.routes.map((route) => [route.domain, route])));
     setNeedsLogin(data.connection?.needsLogin ?? false);
+    setHttpsBlocked(data.connection?.acceptTerms === false);
+    setStorageWarning(data.storageWarning ?? '');
     setStatusError('');
+  }
+  function replaceRoutes(data: Status) {
+    setRevision(data.revision);
+    setRoutes(data.routes);
+    setSavedRoutes(data.routes);
+    setLoaded(true);
+    setReadbackError('');
   }
   async function refreshStatus() {
     const epoch = requestEpoch.current;
@@ -120,10 +139,7 @@ export function Dashboard() {
       const data = await api<Status>('/api/status');
       if (epoch !== requestEpoch.current || savingRef.current) return;
       accept(data);
-      setRevision(data.revision);
-      setRoutes(data.routes);
-      setSavedRoutes(data.routes);
-      setLoaded(true);
+      replaceRoutes(data);
     } finally {
       loadingRef.current = false;
       setLoading(false);
@@ -133,29 +149,25 @@ export function Dashboard() {
     await load();
   }
   useEffect(() => {
-    // A dialog owns its starting revision, even before the first field edit.
-    if (editor) return;
+    // Continue checking access while editing, but preserve the dialog's
+    // starting revision even before the first field edit.
     let active = true,
       timer: ReturnType<typeof setTimeout>;
     async function poll() {
       const epoch = requestEpoch.current;
       try {
         const data = await api<Status>('/api/status');
-        if (active && epoch === requestEpoch.current) {
+        if (active && epoch === requestEpoch.current && !savingRef.current && !loadingRef.current) {
           accept(data);
-          setLoaded(true);
-          if (!dirty && !savingRef.current && !loadingRef.current) {
-            setRoutes(data.routes);
-            setSavedRoutes(data.routes);
-            setRevision(data.revision);
-          }
+          if (!dirty && !editor) replaceRoutes(data);
         }
       } catch (e) {
         if (active && epoch === requestEpoch.current) setStatusError((e as Error).message);
       }
       if (active) timer = setTimeout(poll, 5000);
     }
-    void poll();
+    if (savingRef.current) timer = setTimeout(poll, 5000);
+    else void poll();
     return () => {
       active = false;
       clearTimeout(timer);
@@ -171,32 +183,43 @@ export function Dashboard() {
     window.addEventListener('beforeunload', listener);
     return () => window.removeEventListener('beforeunload', listener);
   }, [dirty, editor]);
-  async function save() {
-    if (savingRef.current || loadingRef.current) return;
+  async function save(retry = false) {
+    if (savingRef.current || loadingRef.current || readbackError) return;
+    if (retry ? dirty || !storageWarning || statusError : !dirty) return;
     savingRef.current = true;
     requestEpoch.current++;
     setSaving(true);
-    let persisted = false;
+    setMessage('');
     try {
-      await api('/api/routes', 'PUT', routes, {
-        'If-Match': String(revision),
-        ...(changes.some((change) => change.removeAuth) ? { 'X-Confirm-Auth-Removal': '1' } : {}),
-      });
-      persisted = true;
-      setRoutes((current) => current.map(({ basicAuthPassword, ...route }) => route));
-      const data = await api<Status>('/api/status');
-      accept(data);
-      setRevision(data.revision);
-      setRoutes(data.routes);
-      setSavedRoutes(data.routes);
-      setMessage('Changes saved.');
-    } catch (e) {
-      if (persisted) {
-        throw new Error(
-          `Changes were saved, but status could not be refreshed. Reload before saving again. ${(e as Error).message}`,
-        );
+      let warning = '';
+      try {
+        await api('/api/routes', 'PUT', routes, {
+          'If-Match': String(revision),
+          ...(changes.some((change) => change.removeAuth) ? { 'X-Confirm-Auth-Removal': '1' } : {}),
+        });
+      } catch (e) {
+        if (!(e instanceof AppliedError)) throw e;
+        warning = e.message;
+        setStorageWarning(warning);
       }
-      throw e;
+      // The operation took effect. Drop secrets and never offer to resubmit it
+      // even if the follow-up read fails or persistence is uncertain.
+      const applied = routes.map(({ basicAuthPassword, ...route }) => route);
+      setRoutes(applied);
+      setSavedRoutes(applied);
+      try {
+        const data = await api<Status>('/api/status');
+        accept(data);
+        replaceRoutes(data);
+        if (warning && !data.storageWarning) setStorageWarning(warning);
+        if (!warning && !data.storageWarning) setMessage('Changes saved.');
+      } catch (e) {
+        const result = warning ? 'Changes applied' : 'Changes were saved';
+        setReadbackError(
+          `${result}, but status could not be refreshed. Reload before saving again. ${(e as Error).message}`,
+        );
+        setHealth({});
+      }
     } finally {
       requestEpoch.current++;
       savingRef.current = false;
@@ -237,13 +260,13 @@ export function Dashboard() {
               Refresh
             </Button>
           )}
-          <Button isDisabled={!loaded || saving || loading} onPress={() => setEditor({})}>
+          <Button isDisabled={!loaded || locked} onPress={() => setEditor({})}>
             Add service
           </Button>
           <Confirm
             label="Save changes"
             title="Apply service changes?"
-            isDisabled={!dirty || saving || loading}
+            isDisabled={!dirty || locked}
             onConfirm={save}
           >
             {changes.map(({ domain, summary }) => (
@@ -258,7 +281,32 @@ export function Dashboard() {
           </Confirm>
         </div>
       </div>
-      {statusError && (
+      {httpsBlocked && (
+        <p className="warning" role="alert">
+          Public HTTPS is blocked for all services. Review the Let’s Encrypt agreement in{' '}
+          <Link href="/settings">Settings</Link>.
+        </p>
+      )}
+      {storageWarning && (
+        <p className="error" role="alert">
+          {storageWarning}{' '}
+          {!dirty && !readbackError && (
+            <Button
+              className="secondary"
+              isDisabled={locked || !!statusError}
+              onPress={() => void save(true).catch((e) => setMessage(e.message))}
+            >
+              Retry service save
+            </Button>
+          )}
+        </p>
+      )}
+      {readbackError && (
+        <p className="error" role="alert">
+          {readbackError}
+        </p>
+      )}
+      {statusError && !readbackError && (
         <p className="error" role="alert">
           Status unavailable: {statusError}. Displayed status may be outdated.
         </p>
@@ -300,7 +348,9 @@ export function Dashboard() {
               {visibleRoutes.map((route) => {
                 const open = expanded.includes(route.domain),
                   total = sites[route.domain],
-                  state = dirty ? undefined : health[route.domain],
+                  pending = changedDomains.has(route.domain),
+                  observed = matchesSaved(observedRoutes.get(route.domain), route),
+                  state = !pending && observed ? health[route.domain] : undefined,
                   cert = statusError ? undefined : state?.certificate;
                 return (
                   <Fragment key={route.domain}>
@@ -349,6 +399,10 @@ export function Dashboard() {
                             </span>
                           )}
                           {route.basicAuth && ' · Basic auth'}
+                          {pending && <span className="warning"> · Unsaved</span>}
+                          {!pending && !observed && !readbackError && (
+                            <span className="warning"> · Changed elsewhere. Reload to review.</span>
+                          )}
                           {!route.peerID && route.enabled && (
                             <span className="error"> · Blocked — select a device in Edit</span>
                           )}
@@ -358,7 +412,7 @@ export function Dashboard() {
                         <Check
                           aria-label={`Enable ${route.domain}`}
                           isSelected={route.enabled}
-                          isDisabled={saving || loading}
+                          isDisabled={locked}
                           onChange={(enabled) => {
                             if (enabled && !route.peerID) {
                               setEditor({ route: { ...route, enabled: true } });
@@ -423,14 +477,14 @@ export function Dashboard() {
                           <Button
                             className="secondary"
                             aria-label={`Edit ${route.domain}`}
-                            isDisabled={saving || loading}
+                            isDisabled={locked}
                             onPress={() => setEditor({ route })}
                           >
                             Edit
                           </Button>
                           <Button
                             className="secondary"
-                            isDisabled={saving || loading}
+                            isDisabled={locked}
                             aria-label={`Remove ${route.domain}`}
                             onPress={() => {
                               setRoutes((prev) => prev.filter((r) => r.domain !== route.domain));
@@ -504,8 +558,17 @@ export function Dashboard() {
       {certificateDomain && (
         <CertificateDialog
           domain={certificateDomain}
-          certificate={statusError || dirty ? undefined : health[certificateDomain]?.certificate}
-          enabled={routes.some((r) => r.domain === certificateDomain && r.enabled)}
+          certificate={
+            statusError ||
+            changedDomains.has(certificateDomain) ||
+            !routes.some(
+              (r) =>
+                r.domain === certificateDomain && matchesSaved(observedRoutes.get(r.domain), r),
+            )
+              ? undefined
+              : health[certificateDomain]?.certificate
+          }
+          enabled={!httpsBlocked && routes.some((r) => r.domain === certificateDomain && r.enabled)}
           onClose={() => setCertificateDomain(undefined)}
           onRefresh={refreshStatus}
         />

@@ -8,6 +8,7 @@
 !cmd/ts-egress/*.go
 !internal/gateway/*.go
 !internal/setup/*.go
+!internal/statefile/*.go
 !internal/ui/*.go
 !web/index.html
 !web/package.json

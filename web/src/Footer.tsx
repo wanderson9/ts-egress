@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { api } from './api';
 
 const repo = 'https://github.com/wanderson9/ts-egress';
 export function Footer() {
@@ -10,10 +11,8 @@ export function Footer() {
   useEffect(() => {
     let active = true;
     const check = () =>
-      fetch('/api/version', { credentials: 'same-origin' })
-        .then(async (response) => {
-          if (!response.ok) return;
-          const value = await response.json();
+      api<typeof release>('/api/version')
+        .then((value) => {
           if (active) setRelease(value);
         })
         .catch(() => {});

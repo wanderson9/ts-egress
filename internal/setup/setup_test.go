@@ -507,7 +507,7 @@ func TestTailnetHandoffEnforcement(t *testing.T) {
 	}
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, httptest.NewRequest("GET", "https://egress.tail.ts.net/setup", nil))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `data-page="setup"`) {
+	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/dashboard" {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	h = testGateway().AdminWithSetup("unused", "egress.tail.ts.net", "https://egress.tail.ts.net", func(context.Context, string) (string, error) { return "", nil }, s.Tailnet())

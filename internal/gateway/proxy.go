@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"ts-egress/internal/statefile"
 )
 
 type table struct {
@@ -51,6 +53,7 @@ type Gateway struct {
 	// HTTP/2 multiplexing and health checks.
 	DialPeer            func(ctx context.Context, id, network, address string) (net.Conn, error)
 	configMu            sync.Mutex
+	routeWriter         statefile.Writer
 	live                atomic.Pointer[table]
 	transport           *http.Transport
 	upgradeTransport    *http.Transport
@@ -71,16 +74,18 @@ type Gateway struct {
 }
 
 type Admission struct {
-	slots   chan struct{}
-	mu      sync.Mutex
-	clients map[netip.Addr]int
+	slots     chan struct{}
+	perSource int
+	mu        sync.Mutex
+	clients   map[netip.Addr]int
 }
 
 func NewAdmission(limit int) *Admission {
-	if limit < 1 {
-		limit = 1
-	}
-	return &Admission{slots: make(chan struct{}, limit), clients: map[netip.Addr]int{}}
+	return newAdmission(limit, 32)
+}
+
+func newAdmission(limit, perSource int) *Admission {
+	return &Admission{slots: make(chan struct{}, max(1, limit)), perSource: max(1, perSource), clients: map[netip.Addr]int{}}
 }
 
 // sourceKey groups addresses one client controls together. An IPv6 subscriber
@@ -95,31 +100,44 @@ func sourceKey(ip netip.Addr) netip.Addr {
 	return ip
 }
 
+// acquire returns zero on success or the reason for rejecting the request.
+// Do not queue behind a saturated source or create a map entry for it.
+func (a *Admission) acquire(ip netip.Addr) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.clients[ip] >= a.perSource {
+		return http.StatusTooManyRequests
+	}
+	select {
+	case a.slots <- struct{}{}:
+		a.clients[ip]++
+		return 0
+	default:
+		return http.StatusServiceUnavailable
+	}
+}
+
+func (a *Admission) release(ip netip.Addr) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	<-a.slots
+	a.clients[ip]--
+	if a.clients[ip] == 0 {
+		delete(a.clients, ip)
+	}
+}
+
 func (a *Admission) Middleware(next http.Handler) http.Handler {
 	if a == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ip := sourceKey(clientIP(r))
-		a.mu.Lock()
-		if a.clients[ip] >= 32 {
-			a.mu.Unlock()
+		switch a.acquire(ip) {
+		case http.StatusTooManyRequests:
 			http.Error(w, "client is at its connection limit", http.StatusTooManyRequests)
-			return
-		}
-		a.clients[ip]++
-		a.mu.Unlock()
-		defer func() {
-			a.mu.Lock()
-			a.clients[ip]--
-			if a.clients[ip] == 0 {
-				delete(a.clients, ip)
-			}
-			a.mu.Unlock()
-		}()
-		select {
-		case a.slots <- struct{}{}:
-			defer func() { <-a.slots }()
+		case 0:
+			defer a.release(ip)
 			next.ServeHTTP(w, r)
 		default:
 			http.Error(w, "gateway is at its connection limit", http.StatusServiceUnavailable)
@@ -153,6 +171,7 @@ func New(dial func(context.Context, string, string) (net.Conn, error)) *Gateway 
 			MaxIdleConns: 1024, MaxIdleConnsPerHost: 128, MaxConnsPerHost: 512,
 			IdleConnTimeout: 90 * time.Second, TLSHandshakeTimeout: 10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second, ExpectContinueTimeout: time.Second,
+			MaxResponseHeaderBytes: 64 << 10,
 		}
 		if !forceHTTP2 {
 			// httputil.ReverseProxy completes a protocol switch by hijacking
@@ -257,7 +276,7 @@ func (g *Gateway) replace(routes []Route) {
 				if g.Health != nil {
 					detail := ""
 					if resp.StatusCode >= 500 {
-						detail = resp.Status
+						detail = statusLabel(resp.StatusCode)
 					}
 					g.Health.responseForRoute(route, detail)
 				}
@@ -431,6 +450,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ErrorPage(w, r, http.StatusForbidden)
 		return
 	}
+	// Charge password verification and its queue to this route as well.
+	state := snapshot.state[host]
+	if state.inflight.Add(1) > maxRouteRequests {
+		state.inflight.Add(-1)
+		ErrorPage(w, r, http.StatusServiceUnavailable)
+		return
+	}
+	defer state.inflight.Add(-1)
 	if credential, required := snapshot.auth[host]; required {
 		if r.TLS == nil {
 			http.Error(w, "HTTPS required", http.StatusUpgradeRequired)
@@ -439,16 +466,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !g.authenticate(w, r, host, credential) {
 			return
 		}
+		// An administrator may have updated the block list during verification.
+		if g.Blocks.Contains(clientIP(r)) {
+			ErrorPage(w, r, http.StatusForbidden)
+			return
+		}
 		r = r.Clone(r.Context())
 		r.Header.Del("Authorization")
 	}
-	state := snapshot.state[host]
-	if state.inflight.Add(1) > maxRouteRequests {
-		state.inflight.Add(-1)
-		ErrorPage(w, r, http.StatusServiceUnavailable)
-		return
-	}
-	defer state.inflight.Add(-1)
 	// Ending the request context also closes an upgraded stream's upstream side.
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()

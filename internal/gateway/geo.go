@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"ts-egress/internal/statefile"
 )
 
 type Country struct {
@@ -26,6 +28,7 @@ type geoDisk struct {
 }
 type Geo struct {
 	mu       sync.Mutex
+	writer   statefile.Writer
 	cache    map[string]Country
 	pending  map[string]bool
 	quota    geoDisk
@@ -69,7 +72,7 @@ func (g *Geo) Close() {
 func (g *Geo) SetEnabled(enabled bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.enabled == enabled && g.quota.Enabled == enabled {
+	if g.enabled == enabled && g.quota.Enabled == enabled && g.healthy && !g.writer.Uncertain() {
 		return nil
 	}
 	// Stop disclosure immediately, even if the durable preference cannot
@@ -82,20 +85,30 @@ func (g *Geo) SetEnabled(enabled bool) error {
 	}
 	previous := g.quota.Enabled
 	g.quota.Enabled = enabled
-	if err := g.persist(); err != nil {
+	err := g.persist()
+	if !statefile.Applied(err) {
 		g.quota.Enabled = previous
-		g.healthy = false
+		if g.enabled != previous {
+			g.healthy = false
+		}
 		return err
 	}
-	if enabled {
+	// The file contains the new consent after rename. New lookups still
+	// require a durable quota reservation before disclosing any address.
+	if enabled && !g.enabled {
 		g.cancel()
 		g.ctx, g.cancel = context.WithCancel(context.Background())
 	}
 	g.healthy = true
 	g.enabled = enabled
-	return nil
+	return err
 }
 func (g *Geo) Enabled() bool { g.mu.Lock(); defer g.mu.Unlock(); return g.enabled }
+func (g *Geo) preference() (enabled, persisted bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.enabled, g.healthy && g.quota.Enabled == g.enabled && !g.writer.Uncertain()
+}
 func publicIP(ip netip.Addr) bool {
 	ip = ip.Unmap()
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() {
@@ -113,34 +126,7 @@ func (g *Geo) persist() error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(g.path), ".geo-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(b); err != nil {
-		f.Close()
-		return err
-	}
-	if err = f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), g.path); err != nil {
-		return err
-	}
-	dir, err := os.Open(filepath.Dir(g.path))
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
+	return g.writer.Replace(g.path, b)
 }
 
 // Countries only queues the first five traffic-ranked, public client IPs. No lookups

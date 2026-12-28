@@ -29,7 +29,7 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	if err := run(flag.CommandLine, os.Args[1:]); err != nil {
 		slog.Error("ts-egress stopped", "error", err)
 		os.Exit(1)
 	}
@@ -165,16 +165,16 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 		rt.status.State = "connected"
 	}
 	rt.mu.Unlock()
-	// HTTPS can be enabled in the Tailscale console after enrollment. Keep
-	// checking instead of forcing a restart when those prerequisites are absent.
+	// Keep the node available for sign-in to the original tailnet. Wait for
+	// DNS, HTTPS and a dashboard administrator before sealing local settings.
 	for {
 		st, err = lc.Status(attemptCtx)
-		if err == nil && running(st) {
+		if err == nil && running(st) && !rt.wrongTailnet(st) {
 			if err := rt.store.BindTailnet(string(st.CurrentTailnet.StableID)); err != nil {
 				fail(err)
 				return
 			}
-			if len(st.CertDomains) > 0 && st.CurrentTailnet.MagicDNSEnabled {
+			if len(st.CertDomains) > 0 && st.CurrentTailnet.MagicDNSEnabled && !needsAdmin(rt.store.Get(), st) {
 				break
 			}
 		}
@@ -193,8 +193,6 @@ func (rt *runtime) connect(attemptCtx context.Context, done chan struct{}, attem
 	}
 	if adopted {
 		slog.Info("the Tailscale account that authorized this gateway is now its administrator", "login", owner)
-	} else if settings := rt.store.Get(); len(settings.Admins) == 0 && !settings.OpenAccess {
-		slog.Warn("this gateway is tagged and has no owning account, so the tailnet dashboard denies everyone; set administrators with -recover-admin -recover-admins")
 	}
 	domain := st.CertDomains[0]
 	ln, err := ts.ListenTLS("tcp", ":443")
@@ -257,7 +255,7 @@ func (rt *runtime) Reauthenticate(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if st.BackendState != "NeedsLogin" && st.AuthURL == "" {
+	if st.BackendState != "NeedsLogin" && st.AuthURL == "" && !rt.wrongTailnet(st) {
 		return errors.New("no Tailscale sign-in required")
 	}
 	return lc.StartLoginInteractive(ctx)
@@ -346,7 +344,16 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 		v.State = "needs-login"
 		v.AuthURL = st.AuthURL
 		return v
+	case "NeedsMachineAuth":
+		v.State = "needs-approval"
+		return v
 	case "Running":
+		if rt.wrongTailnet(st) {
+			v.State = "wrong-tailnet"
+			v.Error = "Sign in to the original tailnet to use this configuration."
+			v.AuthURL = st.AuthURL
+			return v
+		}
 		if !rt.trusted(st) {
 			v.State = "connecting"
 			if listening {
@@ -363,7 +370,8 @@ func (rt *runtime) Status(ctx context.Context) setup.Status {
 	}
 	v.MagicDNS = st.CurrentTailnet.MagicDNSEnabled
 	v.HTTPS = len(st.CertDomains) > 0
-	if listening && v.MagicDNS && v.HTTPS {
+	v.AdminRecoveryRequired = needsAdmin(rt.store.Get(), st)
+	if listening && v.MagicDNS && v.HTTPS && !v.AdminRecoveryRequired {
 		d := st.CertDomains[0]
 		v.AdminURL = "https://" + d
 	}
@@ -446,13 +454,19 @@ func (rt *runtime) dialPeer(ctx context.Context, id, network, address string) (n
 		conn.Close()
 		return nil, err
 	}
-	return rt.track(conn, st, epoch, id, dst)
+	return rt.track(conn, st, epoch, id, host, dst)
+}
+
+// Only unsealed setup can adopt the enrolling user. An ownerless gateway
+// needs an explicit administrator. Never reopen a sealed console for this.
+func needsAdmin(v setup.Settings, st *ipnstate.Status) bool {
+	return len(v.Admins) == 0 && !v.OpenAccess && (v.TailnetOnly || ownerLogin(st) == "")
 }
 
 // ownerLogin returns the account that authorized this node. A tagged node belongs
 // to its tags rather than to a user, so it has no owner to adopt.
 func ownerLogin(st *ipnstate.Status) string {
-	if st == nil || st.Self == nil || (st.Self.Tags != nil && st.Self.Tags.Len() > 0) {
+	if st == nil || st.Self == nil || st.Self.UserID <= 0 || (st.Self.Tags != nil && st.Self.Tags.Len() > 0) {
 		return ""
 	}
 	return st.User[st.Self.UserID].LoginName
@@ -465,10 +479,8 @@ func peerAddress(peers map[key.NodePublic]*ipnstate.PeerStatus, host string) (st
 		if peer == nil || len(peer.TailscaleIPs) == 0 {
 			continue
 		}
-		full := strings.TrimSuffix(peer.DNSName, ".")
-		short, _, _ := strings.Cut(full, ".")
 		ip := peer.TailscaleIPs[0]
-		found := host != "" && (strings.EqualFold(host, full) || strings.EqualFold(host, short))
+		found := peerNameMatches(host, peer.DNSName)
 		for _, addr := range peer.TailscaleIPs {
 			if host == addr.String() {
 				ip = addr
@@ -489,17 +501,45 @@ func peerAddress(peers map[key.NodePublic]*ipnstate.PeerStatus, host string) (st
 	}
 	return match, nil
 }
+func setupURL(addr net.Addr) string {
+	host, port, _ := net.SplitHostPort(addr.String())
+	if host != "127.0.0.1" && host != "::1" {
+		host = "localhost"
+	}
+	return "http://" + net.JoinHostPort(host, port)
+}
+
 func server(h http.Handler) *http.Server {
 	return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 64 * 1024}
 }
-func run() error {
-	recoverMode := flag.Bool("recover-admin", false, "reset the local administrator password and optionally set the Tailscale admin allowlist, then exit")
-	recoveryAdmins := flag.String("recover-admins", "", "comma-separated replacement Tailscale administrator logins for -recover-admin; omit to preserve the current allowlist")
-	state := flag.String("state-dir", "./data", "persistent state directory (Docker defaults to /data)")
-	setupAddr := flag.String("setup", "127.0.0.1:8080", "local console address; publish on host loopback only")
-	httpAddr := flag.String("http", ":80", "public HTTP/ACME address")
-	httpsAddr := flag.String("https", ":443", "public HTTPS address")
-	flag.Parse()
+func run(flags *flag.FlagSet, args []string) error {
+	recoverMode := flags.Bool("recover-admin", false, "reset the local administrator password and optionally set the Tailscale admin allowlist, then exit")
+	var admins []string // nil only when the replacement list was omitted
+	flags.Func("recover-admins", "comma-separated replacement Tailscale administrator logins for -recover-admin; omit to preserve the current allowlist", func(value string) error {
+		if admins != nil {
+			return errors.New("supply the administrator list only once")
+		}
+		admins = strings.Split(value, ",")
+		return nil
+	})
+	state := flags.String("state-dir", "./data", "persistent state directory (Docker defaults to /data)")
+	setupAddr := flags.String("setup", "127.0.0.1:8080", "local console address; publish on host loopback only")
+	httpAddr := flags.String("http", ":80", "public HTTP/ACME address")
+	httpsAddr := flags.String("https", ":443", "public HTTPS address")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 {
+		return errors.New("unexpected positional arguments")
+	}
+	if admins != nil {
+		if !*recoverMode {
+			return errors.New("-recover-admins requires -recover-admin")
+		}
+		if err := setup.NormalizeAdmins(admins); err != nil {
+			return fmt.Errorf("-recover-admins: %w", err)
+		}
+	}
 	lock, err := setup.LockState(*state)
 	if err != nil {
 		return err
@@ -512,10 +552,6 @@ func run() error {
 	if *recoverMode {
 		if store.Get().PasswordHash == "" {
 			return errors.New("cannot recover an unclaimed gateway; use first-run setup")
-		}
-		var admins []string
-		if flag.Lookup("recover-admins").Value.String() != "" {
-			admins = strings.Split(*recoveryAdmins, ",")
 		}
 		return recoverAdmin(store, admins)
 	}
@@ -546,7 +582,8 @@ func run() error {
 	g.Connection = func(ctx context.Context) map[string]any {
 		st := rt.Status(ctx)
 		g.Health.SetPeers(peerHealth(st))
-		return map[string]any{"configured": store.Get().Connect, "needsLogin": st.AuthURL != "" || st.State == "needs-login", "state": st.State}
+		settings := store.Get()
+		return map[string]any{"configured": settings.Connect, "needsLogin": st.AuthURL != "" || st.State == "needs-login", "state": st.State, "acceptTerms": settings.AcceptTerms}
 	}
 	go func() {
 		tick := time.NewTicker(10 * time.Second)
@@ -591,6 +628,10 @@ func run() error {
 		}
 		listeners = append(listeners, ln)
 	}
+	// Leave room above the 512 active requests for TLS and keep-alives.
+	// HTTP validation and the management listeners use independent budgets.
+	listeners[1] = gateway.LimitPublicTCP(listeners[1], 128, 32)
+	listeners[2] = gateway.LimitPublicTCP(listeners[2], 640, 64)
 	errs := make(chan error, 3)
 	go func() { errs <- local.Serve(listeners[0]) }()
 	go func() { errs <- plain.Serve(listeners[1]) }()
@@ -598,7 +639,7 @@ func run() error {
 	if store.Get().Connect {
 		rt.Connect()
 	}
-	slog.Info("setup console ready", "address", listeners[0].Addr(), "note", "open http://localhost:8080; Docker must publish setup on host loopback only")
+	slog.Info("setup console ready", "address", listeners[0].Addr(), "url", setupURL(listeners[0].Addr()), "note", "Docker must publish setup on host loopback only")
 	var serveErr error
 	select {
 	case <-ctx.Done():

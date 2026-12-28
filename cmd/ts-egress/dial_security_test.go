@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
@@ -124,7 +126,7 @@ func TestPeerConnectionRetirement(t *testing.T) {
 	dial := func(epoch uint64, ok bool) {
 		a, b := net.Pipe()
 		t.Cleanup(func() { b.Close() })
-		_, err := rt.track(testPeerConn{a}, st, epoch, "device", netip.MustParseAddrPort(ip+":8080"))
+		_, err := rt.track(testPeerConn{a}, st, epoch, "device", ip, netip.MustParseAddrPort(ip+":8080"))
 		if (err == nil) != ok {
 			t.Fatalf("epoch %d: %v", epoch, err)
 		}
@@ -133,7 +135,7 @@ func TestPeerConnectionRetirement(t *testing.T) {
 	for _, addr := range []string{"100.100.1.2:4444", "100.100.1.3:8080"} {
 		a, b := net.Pipe()
 		t.Cleanup(func() { b.Close() })
-		if _, err := rt.track(testPeerConn{a}, st, 0, "device", netip.MustParseAddrPort(addr)); err == nil {
+		if _, err := rt.track(testPeerConn{a}, st, 0, "device", ip, netip.MustParseAddrPort(addr)); err == nil {
 			t.Fatal("unexpected socket endpoint accepted", addr)
 		}
 	}
@@ -153,4 +155,54 @@ func TestPeerConnectionRetirement(t *testing.T) {
 	dial(0, false)
 	st.Peer[key.NodePublic{}].ID = "replacement"
 	dial(1, false)
+}
+
+func TestPeerRenameRetiresOnlyNamedConnections(t *testing.T) {
+	rt := &runtime{store: enrolledStore(t)}
+	defer rt.retireConnections(nil)
+	const ip = "100.100.1.2"
+	peer := &ipnstate.PeerStatus{
+		ID: "device", InNetworkMap: true, DNSName: "app.mine.ts.net.",
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr(ip)},
+	}
+	st := &ipnstate.Status{
+		BackendState: "Running", Self: &ipnstate.PeerStatus{},
+		TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.100.1.1")},
+		CurrentTailnet: &ipnstate.TailnetStatus{StableID: "original", MagicDNSSuffix: "mine.ts.net"},
+		Peer:           map[key.NodePublic]*ipnstate.PeerStatus{{}: peer},
+	}
+	connect := func(host string, want bool) *peerConn {
+		t.Helper()
+		a, b := net.Pipe()
+		t.Cleanup(func() { b.Close() })
+		c, err := rt.track(testPeerConn{a}, st, 0, "device", host, netip.MustParseAddrPort(ip+":8080"))
+		if (err == nil) != want {
+			t.Fatalf("host %q, name %q: %v", host, peer.DNSName, err)
+		}
+		if !want {
+			_ = b.SetReadDeadline(time.Now().Add(time.Second))
+			if _, err := b.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatalf("rejected socket for %q was left open", host)
+			}
+			return nil
+		}
+		return c.(*peerConn)
+	}
+	connect("app", true)
+	connect("APP.MINE.TS.NET", true)
+	literal := connect(ip, true)
+	rt.retireConnections([]setup.Peer{{ID: "device", Name: "app.mine.ts.net", IPs: []string{ip}}})
+	if len(rt.conns) != 3 {
+		t.Fatal("unchanged name lost connections")
+	}
+	peer.DNSName = "renamed.mine.ts.net."
+	rt.retireConnections([]setup.Peer{{ID: "device", Name: "renamed.mine.ts.net", IPs: []string{ip}}})
+	if len(rt.conns) != 1 || !rt.conns[literal] {
+		t.Fatal("rename must close both named connections and preserve the literal IP connection")
+	}
+	// A name change between resolution and completion of Dial must also fail.
+	connect("app", false)
+	connect("app.mine.ts.net", false)
+	connect("renamed", true)
+	connect(ip, true)
 }

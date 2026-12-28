@@ -66,6 +66,9 @@ func TestListenerFailureAfterUpCanRetry(t *testing.T) {
 		return (&net.Dialer{}).DialContext(ctx, network, api.Listener.Addr().String())
 	}}
 	store := enrolledStore(t)
+	if _, err := store.AdoptOwner("me@example.com", 7); err != nil {
+		t.Fatal(err)
+	}
 	var starts, closes atomic.Int32
 	rt := &runtime{ctx: context.Background(), store: store, newNode: func() tailnetNode { return &readyNode{failingNode{&starts, &closes}, lc} }}
 	for range 2 {
@@ -354,6 +357,9 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		admin:   &http.Server{},
 		status:  setup.Status{State: "connected", AdminURL: "https://old.tail.ts.net"},
 	}
+	if _, err := rt.store.AdoptOwner("admin@example.com", 7); err != nil {
+		t.Fatal(err)
+	}
 	currentHost := func() (string, string) { return rt.adminHost(t.Context(), lc) }
 	h := g.AdminWithHost("unused", currentHost, func(context.Context, string) (string, error) { return "admin@example.com", nil }, nil)
 	if err := rt.Logout(context.Background()); err != nil {
@@ -376,6 +382,11 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 	if st := rt.Status(context.Background()); st.AdminURL != "https://new.tail.ts.net" {
 		t.Fatalf("AdminURL not refreshed: %q", st.AdminURL)
 	}
+	list := httptest.NewRecorder()
+	h.ServeHTTP(list, httptest.NewRequest("GET", "https://new.tail.ts.net/api/blocks", nil))
+	if list.Code != http.StatusOK || list.Header().Get("ETag") == "" {
+		t.Fatalf("block list unavailable: %d %s", list.Code, list.Body.String())
+	}
 	for _, tc := range []struct {
 		host, origin string
 		want         int
@@ -385,6 +396,7 @@ func TestLogoutAndReLoginRefreshesAdminHost(t *testing.T) {
 		{"new.tail.ts.net", "https://new.tail.ts.net", http.StatusNoContent},
 	} {
 		r := httptest.NewRequest(http.MethodPut, "https://"+tc.host+"/api/blocks", strings.NewReader(`{"ip":"203.0.113.10","blocked":true}`))
+		r.Header.Set("If-Match", list.Header().Get("ETag"))
 		r.Header.Set("Origin", tc.origin)
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-TS-Egress", "1")

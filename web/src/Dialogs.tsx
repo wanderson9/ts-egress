@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Button, Dialog, Heading, Modal, ModalOverlay, Form, Link } from 'react-aria-components';
+import { Button, Dialog, Heading, Modal, ModalOverlay, Form } from 'react-aria-components';
 import { api, type Route, type ServiceHealth, type SetupStatus } from './api';
 import { Check, Field } from './components';
 
@@ -217,6 +217,10 @@ export function ServiceEditor({
         </Check>
         {requireAuth && (
           <div className="credentials">
+            <p className="warning">
+              The gateway removes the Authorization header. Apps that need their own Basic or bearer
+              credentials won’t receive them.
+            </p>
             <Field
               label="Username"
               isRequired
@@ -337,14 +341,25 @@ export function CertificateDialog({
     </Popup>
   );
 }
+function ReconnectInstructions() {
+  return (
+    <>
+      <p>
+        On the gateway host, open the local console at <code>http://127.0.0.1:8080</code> and
+        reconnect to the original tailnet.
+      </p>
+      <p>From another computer, forward the console port over SSH first.</p>
+      <pre className="error-detail">ssh -L 8080:127.0.0.1:8080 user@host</pre>
+      <p>Use your configured port if it differs from 8080.</p>
+    </>
+  );
+}
 export function Reauthenticate() {
   return (
     <Popup title="Tailscale authentication required" blocking>
-      <p>Reconnect this gateway from its local setup console or an SSH tunnel.</p>
+      <ReconnectInstructions />
       <div className="actions">
-        <Link className="primary-link" href="/setup?step=2">
-          Back to setup →
-        </Link>
+        <Button onPress={() => window.location.reload()}>Reload dashboard</Button>
       </div>
     </Popup>
   );
@@ -352,22 +367,8 @@ export function Reauthenticate() {
 export function LoggedOut() {
   return (
     <Popup title="Tailscale logout requested" blocking>
-      <p>
-        Logout is running. This dashboard may become unreachable. Check the local console for the
-        result and reconnect there.
-      </p>
-      <p>
-        To reconnect, open the gateway's local setup console on the host and choose{' '}
-        <strong>Sign in to Tailscale</strong> or <strong>Retry connection</strong>:
-      </p>
-      <p>
-        <code>http://127.0.0.1:8080</code>
-      </p>
-      <p>
-        From another machine, forward that port first, for example{' '}
-        <code>ssh -L 8080:127.0.0.1:8080 user@host</code>, then open the address above. Tailscale
-        sign-in does not work from this page while the gateway is logged out.
-      </p>
+      <p>Logout is running. This dashboard may become unreachable.</p>
+      <ReconnectInstructions />
     </Popup>
   );
 }

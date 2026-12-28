@@ -16,18 +16,20 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 	"ts-egress/internal/gateway"
+	"ts-egress/internal/statefile"
 	"ts-egress/internal/ui"
 )
 
 type Status struct {
-	State     string     `json:"state"`
-	KeyExpiry *time.Time `json:"keyExpiry,omitempty"`
-	AuthURL   string     `json:"authURL,omitempty"`
-	AdminURL  string     `json:"adminURL,omitempty"`
-	Error     string     `json:"error,omitempty"`
-	Peers     []Peer     `json:"peers"`
-	MagicDNS  bool       `json:"magicDNS"`
-	HTTPS     bool       `json:"https"`
+	State                 string     `json:"state"`
+	KeyExpiry             *time.Time `json:"keyExpiry,omitempty"`
+	AuthURL               string     `json:"authURL,omitempty"`
+	AdminURL              string     `json:"adminURL,omitempty"`
+	AdminRecoveryRequired bool       `json:"adminRecoveryRequired,omitempty"`
+	Error                 string     `json:"error,omitempty"`
+	Peers                 []Peer     `json:"peers"`
+	MagicDNS              bool       `json:"magicDNS"`
+	HTTPS                 bool       `json:"https"`
 }
 type Peer struct {
 	ID     string   `json:"id"`
@@ -53,7 +55,7 @@ type Server struct {
 	store              *Store
 	runtime            Runtime
 	mu                 sync.Mutex
-	credentialsMu      sync.Mutex // Serializes validation/issuance with password changes/revocation.
+	credentialsMu      sync.Mutex // Serializes local mutations with session issuance and revocation.
 	sessions           map[string]session
 	nextLogin          time.Time
 	nextPasswordChange time.Time
@@ -89,6 +91,35 @@ func (s *Server) issue(w http.ResponseWriter) {
 	s.sessions = map[string]session{t: {expires: time.Now().Add(8 * time.Hour)}}
 	http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Value: t, Path: "/api/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 8 * 3600})
 }
+
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) bool {
+	if !s.authenticated(r) {
+		http.Error(w, "sign in required", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+// lockSession rechecks authorization after any blocking reads. A logout or
+// new login can revoke the session while a request body is arriving.
+// On success the caller holds credentialsMu until the mutation completes.
+func (s *Server) lockSession(w http.ResponseWriter, r *http.Request) bool {
+	s.credentialsMu.Lock()
+	if !s.requireSession(w, r) {
+		s.credentialsMu.Unlock()
+		return false
+	}
+	return true
+}
+
+// Caller holds credentialsMu.
+func (s *Server) revokeSessions(w http.ResponseWriter) {
+	s.mu.Lock()
+	clear(s.sessions)
+	s.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+}
+
 func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 16*1024)
 	d := json.NewDecoder(r.Body)
@@ -172,12 +203,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid setup token; read setup-token in the state directory", http.StatusForbidden)
 				return
 			}
-			if err := s.store.Claim(body.Password); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
+			err := s.store.Claim(body.Password)
+			if statefile.Applied(err) {
+				if removeErr := s.removeToken(); removeErr != nil {
+					slog.Warn("remove consumed setup token", "error", removeErr)
+				}
 			}
-			if err := s.removeToken(); err != nil {
-				slog.Warn("remove consumed setup token", "error", err)
+			if err != nil {
+				settingsError(w, "Administrator password", err)
+				return
 			}
 		} else {
 			if len(body.Password) > 72 || bcrypt.CompareHashAndPassword([]byte(s.store.Get().PasswordHash), []byte(body.Password)) != nil {
@@ -190,8 +224,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/dashboard") {
-		if !private && !s.authenticated(r) {
-			http.Error(w, "sign in required", http.StatusUnauthorized)
+		if !private && !s.requireSession(w, r) {
 			return
 		}
 		switch {
@@ -223,6 +256,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "use the local console", http.StatusForbidden)
 				return
 			}
+			if !s.lockSession(w, r) {
+				return
+			}
+			defer s.credentialsMu.Unlock()
 			if !s.store.Get().Connect {
 				http.Error(w, "save connection settings first", http.StatusBadRequest)
 				return
@@ -239,7 +276,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "reauthentication unavailable", http.StatusServiceUnavailable)
 				return
 			}
-			if err := runtime.Reauthenticate(r.Context()); err != nil {
+			if !s.lockSession(w, r) {
+				return
+			}
+			err := func() error {
+				defer s.credentialsMu.Unlock()
+				ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				defer cancel()
+				return runtime.Reauthenticate(ctx)
+			}()
+			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
@@ -253,6 +299,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					time.Sleep(100 * time.Millisecond)
 				}
 			}
+			if !s.requireSession(w, r) {
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(map[string]string{"authURL": authURL})
 		case r.Method == "POST" && r.URL.Path == "/api/setup/logout":
@@ -260,18 +309,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "use the local console", http.StatusForbidden)
 				return
 			}
-			s.mu.Lock()
-			s.sessions = map[string]session{}
-			s.mu.Unlock()
-			http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			if !s.lockSession(w, r) {
+				return
+			}
+			defer s.credentialsMu.Unlock()
+			s.revokeSessions(w)
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == "GET" && r.URL.Path == "/api/setup/status":
 			w.Header().Set("Content-Type", "application/json")
-			settings, revision := s.store.Snapshot()
+			settings, revision, uncertain := s.store.snapshot()
 			w.Header().Set("ETag", `"`+strconv.FormatUint(revision, 10)+`"`)
 			st := s.runtime.Status(r.Context())
+			if !private && !s.requireSession(w, r) {
+				return
+			}
 			if private {
 				st.AuthURL = ""
+				st.AdminRecoveryRequired = false
 			}
 			if !private {
 				st.Peers = []Peer{}
@@ -280,20 +334,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				settings.Admins = nil
 				settings.Email = ""
 			}
-			json.NewEncoder(w).Encode(map[string]any{"settings": settings, "settingsRevision": revision, "tailnet": st, "identity": gateway.AdminIdentity(r.Context())})
+			json.NewEncoder(w).Encode(map[string]any{"settings": settings, "settingsRevision": revision, "tailnet": st, "identity": gateway.AdminIdentity(r.Context()), "storageWarning": ui.StorageWarning("Gateway settings", uncertain)})
 		case r.Method == "POST" && r.URL.Path == "/api/setup/password":
 			if private {
 				http.Error(w, "change password from the local console", http.StatusForbidden)
 				return
 			}
-			s.mu.Lock()
-			if time.Now().Before(s.nextPasswordChange) {
-				s.mu.Unlock()
-				http.Error(w, "try again shortly", http.StatusTooManyRequests)
-				return
-			}
-			s.nextPasswordChange = time.Now().Add(time.Second)
-			s.mu.Unlock()
 			var body struct {
 				Current string `json:"current"`
 				Next    string `json:"next"`
@@ -302,17 +348,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "invalid JSON", http.StatusBadRequest)
 				return
 			}
-			s.credentialsMu.Lock()
-			defer s.credentialsMu.Unlock()
-			if err := s.store.ChangePassword(body.Current, body.Next); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
+			if !s.lockSession(w, r) {
 				return
 			}
-			s.mu.Lock()
-			s.sessions = map[string]session{}
-			s.mu.Unlock()
-			if _, err := r.Cookie("ts_egress_session"); err == nil {
-				http.SetCookie(w, &http.Cookie{Name: "ts_egress_session", Path: "/api/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+			defer s.credentialsMu.Unlock()
+			if time.Now().Before(s.nextPasswordChange) {
+				http.Error(w, "try again shortly", http.StatusTooManyRequests)
+				return
+			}
+			s.nextPasswordChange = time.Now().Add(time.Second)
+			err := s.store.ChangePassword(body.Current, body.Next)
+			if statefile.Applied(err) {
+				s.revokeSessions(w)
+			}
+			if err != nil {
+				settingsError(w, "Administrator password", err)
+				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.Method == "PUT" && r.URL.Path == "/api/setup/settings":
@@ -320,6 +371,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if decode(w, r, &v) != nil {
 				http.Error(w, "invalid settings JSON", http.StatusBadRequest)
 				return
+			}
+			if !private {
+				if !s.lockSession(w, r) {
+					return
+				}
+				defer s.credentialsMu.Unlock()
 			}
 			current, observed := s.store.Snapshot()
 			if !private && current.TailnetOnly {
@@ -341,16 +398,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "settings changed; reload before saving", http.StatusConflict)
 				return
 			}
-			if err := s.store.UpdateAtRevision(v, revision, true); err != nil {
-				if strings.Contains(err.Error(), "settings changed") {
-					http.Error(w, err.Error(), http.StatusConflict)
-					return
-				}
-				http.Error(w, err.Error(), http.StatusBadRequest)
+			save := func() error { return s.store.UpdateAtRevision(v, revision, true) }
+			if private && current.AcceptTerms != v.AcceptTerms {
+				err = gateway.WithConfirmedPublicHTTPS(r, save)
+			} else {
+				err = save()
+			}
+			if err == gateway.ErrReviewRoutes {
+				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
-			if v.Connect {
+			if v.Connect && statefile.Applied(err) {
 				s.runtime.Connect()
+			}
+			if err != nil {
+				settingsError(w, "Gateway settings", err)
+				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/dashboard" || r.URL.Path == "/api/routes" || r.URL.Path == "/api/status" || r.URL.Path == "/api/activity" || r.URL.Path == "/api/certificate/retry":
@@ -365,6 +428,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ui.Serve(w, r, "setup")
+}
+
+func settingsError(w http.ResponseWriter, subject string, err error) {
+	switch {
+	case errors.Is(err, statefile.ErrNotSaved), errors.Is(err, statefile.ErrDurability):
+		ui.StorageError(w, subject, err)
+	case strings.Contains(err.Error(), "settings changed"):
+		http.Error(w, err.Error(), http.StatusConflict)
+	default:
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	}
 }
 
 func excludesAdmin(admins []string, actor string) bool {

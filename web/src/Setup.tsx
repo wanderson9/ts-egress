@@ -1,191 +1,332 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Form, Link } from 'react-aria-components';
-import { api, safeHTTPS, type Route, type Settings, type SetupStatus } from './api';
-import { Check, Confirm, Field, Notice, Status } from './components';
-import { LoggedOut } from './Dialogs';
+import {
+  api,
+  AppliedError,
+  safeHTTPS,
+  SessionExpiredError,
+  type Settings,
+  type SetupStatus,
+} from './api';
+import { Check, Field, Notice, Status } from './components';
 
 type Session = { claimed: boolean; authenticated: boolean; tailnet?: boolean };
-const initial: Settings = {
-  hostname: 'ts-egress',
-  admins: [],
-  email: '',
-  acceptTerms: false,
-  connect: false,
-};
+type SignedOut = (message: string) => void;
+
+function passwordIssue(password: string) {
+  const bytes = new TextEncoder().encode(password).length;
+  return bytes < 12 || bytes > 72 ? 'Password must be 12–72 UTF-8 bytes.' : '';
+}
+
+function Retry({ error, onRetry }: { error: string; onRetry: () => void }) {
+  return (
+    <div className="actions">
+      <p role="alert" className="error">
+        {error}
+      </p>
+      <Button className="secondary" onPress={onRetry}>
+        Retry
+      </Button>
+    </div>
+  );
+}
+
 export function Setup() {
   const [session, setSession] = useState<Session>();
-  useEffect(() => {
-    document.title = `${!session ? 'Gateway setup' : !session.authenticated ? (session.claimed ? 'Sign in' : 'Create administrator') : location.pathname === '/password' ? 'Change password' : 'Gateway setup'} · ts-egress`;
-  }, [session?.authenticated, session?.claimed]);
-  const [status, setStatus] = useState<SetupStatus>();
-  const [stale, setStale] = useState(false);
-  const [draft, setDraft] = useState<Settings>(initial);
-  const [allowAllTailnetUsers, setAllowAllTailnetUsers] = useState(false);
-  const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [setupToken, setSetupToken] = useState('');
+  const [readError, setReadError] = useState('');
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
-  const [waitingForLogin, setWaitingForLogin] = useState(false);
-  const [requestedLoginURL, setRequestedLoginURL] = useState<string>();
-  const [device, setDevice] = useState('');
-  const [deviceID, setDeviceID] = useState<string>();
-  const [domain, setDomain] = useState('');
-  const [port, setPort] = useState('3000');
-  const [protocol, setProtocol] = useState('http');
-  const [step, setStep] = useState(1);
-  const [refreshing, setRefreshing] = useState(false);
-  const [loggedOut, setLoggedOut] = useState(false);
-  const [preconfigured, setPreconfigured] = useState(false);
-  const [settingsRevision, setSettingsRevision] = useState(0);
-  const [geolocationEnabled, setGeolocationEnabled] = useState(false);
-  const heading = useRef<HTMLHeadingElement>(null);
-  const initialized = useRef(false);
+  const [check, setCheck] = useState<{ failure?: Error; claiming?: boolean }>({});
+  const passwordPage = location.pathname === '/password';
+  const title = !session
+    ? 'Gateway setup'
+    : !session.authenticated
+      ? session.claimed
+        ? 'Sign in'
+        : 'Create administrator'
+      : passwordPage
+        ? 'Change password'
+        : 'Gateway setup';
   useEffect(() => {
-    heading.current?.focus();
-    setMessage('');
-  }, [step]);
-  function acceptStatus(data: SetupStatus) {
-    setStale(false);
-    data.tailnet.peers = [...data.tailnet.peers]
-      .map((p) => ({ ...p, ips: [...p.ips].sort() }))
-      .sort((a, b) => (a.name || a.ips[0]).localeCompare(b.name || b.ips[0]));
-    setStatus((previous) => (JSON.stringify(previous) === JSON.stringify(data) ? previous : data));
-  }
-  async function refreshDevices() {
-    setRefreshing(true);
+    document.title = title + ' · ts-egress';
+  }, [title]);
+
+  // A lost response can follow a successful claim. Always read the session
+  // before offering the single-use setup token form again.
+  useEffect(() => {
+    let active = true;
+    setReadError('');
+    api<Session>('/api/setup/session')
+      .then((current) => {
+        if (!active) return;
+        setSession(current);
+        if (check.failure instanceof AppliedError) {
+          setMessage(
+            check.failure.message +
+              (current.authenticated ? '' : ' Sign in with the password you chose.'),
+          );
+        } else if (check.claiming && current.claimed && !current.authenticated) {
+          setMessage('This gateway is claimed. Sign in with your administrator password.');
+        } else {
+          setMessage(current.authenticated ? '' : (check.failure?.message ?? ''));
+        }
+      })
+      .catch((error) => {
+        if (active) setReadError('Could not check the local session. ' + error.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [check]);
+
+  const signedOut = useCallback((reason: string) => {
+    setSession({ claimed: true, authenticated: false });
+    setMessage(reason);
+  }, []);
+
+  async function signOut() {
+    setBusy(true);
     try {
-      acceptStatus(await api<SetupStatus>('/api/setup/status'));
+      await api('/api/setup/logout', 'POST', {});
+      signedOut('Signed out.');
     } catch (e) {
-      setMessage((e as Error).message);
+      if (e instanceof SessionExpiredError) signedOut('Signed out.');
+      else setMessage('Could not confirm sign-out. ' + (e as Error).message);
     } finally {
-      setRefreshing(false);
+      setBusy(false);
     }
   }
+
+  async function authenticate(form: HTMLFormElement, claimed: boolean) {
+    if (busy) return;
+    const values = new FormData(form);
+    const password = String(values.get('password'));
+    if (!claimed) {
+      const issue = passwordIssue(password);
+      if (issue || password !== values.get('confirmation')) {
+        setMessage(issue || 'Passwords do not match.');
+        return;
+      }
+    }
+    setBusy(true);
+    setMessage('');
+    let failure: Error | undefined;
+    try {
+      await api(
+        claimed ? '/api/setup/login' : '/api/setup/claim',
+        'POST',
+        claimed ? { password } : { password, setupToken: String(values.get('token')).trim() },
+      );
+    } catch (error) {
+      failure = error as Error;
+    } finally {
+      setSession(undefined);
+      setCheck({ failure, claiming: !claimed });
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <header>
+        <Link className="brand" href={session?.tailnet ? '/dashboard' : '/'}>
+          ts-egress
+        </Link>
+        {session?.authenticated && !session.tailnet && (
+          <Button className="secondary" isDisabled={busy} onPress={signOut}>
+            Sign out
+          </Button>
+        )}
+      </header>
+      <div className="page-heading">
+        <h1>{title}</h1>
+      </div>
+      <Notice message={message} />
+      {!session ? (
+        readError ? (
+          <Retry error={readError} onRetry={() => setCheck({ ...check })} />
+        ) : (
+          <p role="status">Loading local console…</p>
+        )
+      ) : session.tailnet ? (
+        <Link href="/dashboard">Open private dashboard</Link>
+      ) : !session.authenticated ? (
+        <section className="panel padded">
+          <Form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void authenticate(e.currentTarget, session.claimed);
+            }}
+          >
+            {!session.claimed && (
+              <Field
+                label="Setup token"
+                name="token"
+                type="password"
+                description="Read setup-token in the state directory. For Docker, run docker compose exec ts-egress cat /data/setup-token"
+                autoComplete="off"
+                isRequired
+              />
+            )}
+            <Field
+              label="Administrator password"
+              name="password"
+              type="password"
+              description={session.claimed ? undefined : '12–72 UTF-8 bytes'}
+              autoComplete={session.claimed ? 'current-password' : 'new-password'}
+              isRequired
+            />
+            {!session.claimed && (
+              <Field
+                label="Confirm administrator password"
+                name="confirmation"
+                type="password"
+                autoComplete="new-password"
+                isRequired
+              />
+            )}
+            <div className="actions">
+              <Button type="submit" isDisabled={busy}>
+                {busy ? 'Saving…' : session.claimed ? 'Sign in →' : 'Create administrator →'}
+              </Button>
+            </div>
+          </Form>
+        </section>
+      ) : passwordPage ? (
+        <LocalPassword signedOut={signedOut} />
+      ) : (
+        <LocalConsole signedOut={signedOut} />
+      )}
+    </>
+  );
+}
+
+type Draft = { settings: Settings; revision: number };
+
+function newDraft(data: SetupStatus): Draft {
+  return {
+    settings: { ...data.settings, admins: data.settings.admins ?? [] },
+    revision: data.settingsRevision,
+  };
+}
+
+function LocalConsole({ signedOut }: { signedOut: SignedOut }) {
+  const [status, setStatus] = useState<SetupStatus>();
+  const [draft, setDraft] = useState<Draft>();
+  const [step, setStep] = useState<1 | 2>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [readError, setReadError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [waitingForLogin, setWaitingForLogin] = useState(false);
+  const [requestedLoginURL, setRequestedLoginURL] = useState<string>();
+  const heading = useRef<HTMLHeadingElement>(null);
+
   useEffect(() => {
-    api<Session>('/api/setup/session')
-      .then(setSession)
-      .catch((e) => setMessage(e.message));
-  }, []);
-  useEffect(() => {
-    if (!session?.tailnet || !session.authenticated) return;
-    api<{ enabled: boolean }>('/api/geolocation')
-      .then((value) => setGeolocationEnabled(value.enabled))
-      .catch(() => setGeolocationEnabled(false));
-  }, [session?.tailnet, session?.authenticated]);
-  useEffect(() => {
-    if (!session?.authenticated || loggedOut) return;
-    let active = true,
-      timer: ReturnType<typeof setTimeout>;
-    let first = true;
+    if (busy) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
     async function poll() {
       try {
         const data = await api<SetupStatus>('/api/setup/status');
         if (!active) return;
-        acceptStatus(data);
-        if (first) {
-          if (!initialized.current) {
-            setDraft({ ...data.settings, admins: data.settings.admins ?? [] });
-            setAllowAllTailnetUsers(!!data.settings.openAccess);
-            setSettingsRevision(data.settingsRevision);
-            initialized.current = true;
-            const forceConnect = new URLSearchParams(location.search).get('step') === '2';
-            if (
-              session?.tailnet &&
-              data.settings.connect &&
-              !forceConnect &&
-              data.tailnet.state === 'connected' &&
-              data.tailnet.magicDNS &&
-              data.tailnet.https &&
-              !data.tailnet.authURL &&
-              data.tailnet.adminURL
-            ) {
-              const sites = await api<{ routes: Route[]; revision: number }>('/api/status');
-              if (active) {
-                setPreconfigured(sites.routes.length > 0);
-                setStep(data.settings.connect ? (sites.routes.length ? 4 : 2) : 1);
-              }
-            } else setStep(data.settings.connect ? 2 : 1);
-          }
-          first = false;
+        setStatus(data);
+        setReadError('');
+        setStep((previous) =>
+          data.settings.tailnetOnly ? 2 : (previous ?? (data.settings.connect ? 2 : 1)),
+        );
+        if (data.settings.tailnetOnly) {
+          setDraft(undefined);
+        } else {
+          // Polls must never advance an unsaved draft's If-Match revision.
+          setDraft((previous) => previous ?? newDraft(data));
         }
-      } catch (e) {
-        if (active) {
-          setStale(true);
-          setRequestedLoginURL(undefined);
-          setMessage((e as Error).message);
+        if (!data.settings.connect) return;
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof SessionExpiredError) {
+          signedOut('Session expired. Sign in again.');
+          return;
         }
+        setReadError('Could not check gateway status. ' + (error as Error).message);
+        setRequestedLoginURL(undefined);
       }
-      if (active && (step === 2 || (status?.settings.tailnetOnly && !session?.tailnet)))
-        timer = setTimeout(poll, 3000);
+      timer = setTimeout(poll, 3000);
     }
     void poll();
     return () => {
       active = false;
       clearTimeout(timer);
     };
-  }, [session?.authenticated, session?.tailnet, step, status?.settings.tailnetOnly, loggedOut]);
-  async function save(connect: boolean, advance = false) {
+  }, [busy, retry, signedOut]);
+
+  const statusLoaded = !!status;
+  useEffect(() => {
+    heading.current?.focus();
+  }, [step, statusLoaded]);
+
+  function failed(error: unknown) {
+    if (error instanceof SessionExpiredError) signedOut('Session expired. Sign in again.');
+    else setMessage((error as Error).message);
+  }
+
+  async function save(connect: boolean) {
+    if (!draft || busy || readError || status?.settingsRevision !== draft.revision) return;
+    const admins = draft.settings.admins.map((a) => a.trim()).filter(Boolean);
+    const settings = {
+      ...draft.settings,
+      admins,
+      openAccess: admins.length === 0 && !!draft.settings.openAccess,
+      connect,
+    };
+    if (!settings.email || !settings.acceptTerms) {
+      setMessage('Add a certificate contact email and accept the certificate terms to continue.');
+      return;
+    }
     setBusy(true);
+    setMessage('');
     try {
-      const admins = draft.admins.map((a) => a.trim()).filter(Boolean);
-      const settings = {
-        ...draft,
-        admins,
-        openAccess: admins.length === 0 && allowAllTailnetUsers,
-        connect,
-      };
-      if (!settings.email || !settings.acceptTerms)
-        throw new Error(
-          'Add a certificate contact email and accept the certificate terms to continue.',
-        );
       await api('/api/setup/settings', 'PUT', settings, {
-        'If-Match': String(settingsRevision),
+        'If-Match': String(draft.revision),
         ...(settings.openAccess ? { 'X-Confirm-Admin-Change': '1' } : {}),
       });
-      const data = await api<SetupStatus>('/api/setup/status');
-      setDraft({ ...data.settings, admins: data.settings.admins ?? [] });
-      setSettingsRevision(data.settingsRevision);
-      acceptStatus(data);
-      if (advance && !preconfigured) setStep(2);
-      else setMessage('Follow the authorization link when it appears.');
-    } catch (e) {
-      setMessage((e as Error).message);
+    } catch (error) {
+      failed(error);
+      if (!(error instanceof AppliedError)) return;
     } finally {
       setBusy(false);
     }
+    // Wait for the next authoritative revision even when directory sync failed.
+    setStatus(undefined);
+    setDraft(undefined);
+    setStep(2);
+    setRetry((n) => n + 1);
   }
-  async function saveGeolocation(enabled: boolean) {
-    try {
-      await api('/api/geolocation', 'PUT', { enabled });
-      setGeolocationEnabled(enabled);
-      setMessage(enabled ? 'Country lookups enabled.' : 'Country lookups disabled.');
-    } catch (error) {
-      setMessage((error as Error).message);
-    }
-  }
-  const tailnet = stale ? undefined : status?.tailnet;
+
+  const tailnet = readError ? undefined : status?.tailnet;
+  const state = tailnet?.state;
+  const needsLogin = state === 'needs-login' || state === 'wrong-tailnet';
   const loginURL =
-      !session?.tailnet &&
-      !stale &&
-      (safeHTTPS(tailnet?.authURL) ??
-        (tailnet?.state === 'needs-login' ? requestedLoginURL : undefined)),
-    adminURL = safeHTTPS(tailnet?.adminURL);
-  const peers = tailnet?.peers ?? [];
-  const chosenDevice = device;
-  const selectedPeer = peers.find((p) => (p.name || p.ips[0]) === device && p.id === deviceID);
-  const ready =
-    tailnet?.state === 'connected' &&
-    !tailnet.authURL &&
-    tailnet.magicDNS &&
+    state === 'needs-approval'
+      ? undefined
+      : (safeHTTPS(tailnet?.authURL) ?? (needsLogin ? requestedLoginURL : undefined));
+  const adminURL =
+    state === 'connected' &&
+    tailnet?.magicDNS &&
     tailnet.https &&
-    !!adminURL;
-  const handoff = !!status?.settings.tailnetOnly && !session?.tailnet;
+    !tailnet.authURL &&
+    !tailnet.adminRecoveryRequired &&
+    status?.settings.tailnetOnly
+      ? safeHTTPS(tailnet.adminURL)
+      : undefined;
+  const sealed = !!status?.settings.tailnetOnly;
+  const revisionChanged = !!draft && status?.settingsRevision !== draft.revision;
+
   useEffect(() => {
-    if (loginURL || tailnet?.state === 'connected' || tailnet?.state === 'error')
-      setWaitingForLogin(false);
-    if (tailnet?.state !== 'needs-login' || tailnet.authURL) setRequestedLoginURL(undefined);
-  }, [loginURL, tailnet?.state, tailnet?.authURL]);
+    if (!needsLogin || tailnet?.authURL) setRequestedLoginURL(undefined);
+    if (loginURL || !needsLogin) setWaitingForLogin(false);
+  }, [loginURL, needsLogin, tailnet?.authURL]);
+
   useEffect(() => {
     if (!waitingForLogin) return;
     const timer = setTimeout(() => {
@@ -194,407 +335,209 @@ export function Setup() {
     }, 30000);
     return () => clearTimeout(timer);
   }, [waitingForLogin]);
-  const connectionLabel = stale
-    ? 'Connection status unavailable'
-    : ((
-        {
-          'not-connected': 'Not connected',
-          connecting: 'Connecting…',
-          'needs-login': 'Signed out of Tailscale',
-          connected: 'Connected',
-          error: 'Connection error',
-          unknown: 'Connection status unavailable',
-        } as Record<string, string>
-      )[tailnet?.state ?? ''] ?? 'Checking Tailscale…');
-  const connectionTone = (
-    ready
-      ? 'ok'
-      : ((
-          {
-            connected: 'ok',
-            connecting: 'warn',
-            'needs-login': 'warn',
-            error: 'error',
-          } as Record<string, string>
-        )[tailnet?.state ?? ''] ?? 'idle')
-  ) as 'ok' | 'warn' | 'error' | 'idle';
-  // Publishing is hidden once any domain is already configured.
-  const stepDefs: [number, string][] = preconfigured
-    ? [
-        [1, 'Configure'],
-        [2, 'Connect'],
-        [4, 'Ready'],
-      ]
-    : [
-        [1, 'Configure'],
-        [2, 'Connect'],
-        [3, 'Publish'],
-        [4, 'Ready'],
-      ];
-  // Request the link first. Never open a blank tab while Tailscale prepares it.
-  async function signIn() {
+
+  async function connect(reauthenticate: boolean) {
     if (waitingForLogin || busy) return;
-    setWaitingForLogin(true);
+    setMessage('');
     setBusy(true);
     try {
-      const result = await api<{ authURL?: string }>('/api/setup/reauthenticate', 'POST', {});
-      setRequestedLoginURL(safeHTTPS(result.authURL));
-      await refreshDevices();
-    } catch (e) {
-      setWaitingForLogin(false);
-      setMessage((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
-  async function reconnect() {
-    setBusy(true);
-    try {
-      await api('/api/setup/connect', 'POST', {});
-      await refreshDevices();
+      if (reauthenticate) {
+        setWaitingForLogin(true);
+        const result = await api<{ authURL?: string }>('/api/setup/reauthenticate', 'POST', {});
+        setRequestedLoginURL(safeHTTPS(result.authURL));
+      } else {
+        await api('/api/setup/connect', 'POST', {});
+      }
     } catch (error) {
-      setMessage((error as Error).message);
+      setWaitingForLogin(false);
+      failed(error);
     } finally {
       setBusy(false);
+      setRetry((n) => n + 1);
     }
   }
-  // Once the private dashboard is ready, the sealed local console has nothing
-  // left to manage, so hand the browser over to the tailnet address.
-  useEffect(() => {
-    if (handoff && ready && adminURL && location.pathname !== '/password')
-      window.location.assign(adminURL);
-  }, [handoff, ready, adminURL]);
-  async function publish() {
-    try {
-      if (!status?.settings.acceptTerms)
-        throw new Error('Save the certificate contact and accept its terms first.');
-      const data = await api<{ routes: Route[]; revision: number }>('/api/status');
-      const normalized = domain.trim().toLowerCase();
-      if (data.routes.some((r) => r.domain === normalized))
-        throw new Error('This domain already has a route. Edit it in the route manager.');
-      if (
-        !selectedPeer ||
-        !normalized ||
-        !/^\d+$/.test(port) ||
-        Number(port) < 1 ||
-        Number(port) > 65535
-      )
-        throw new Error('Choose an available device, public domain and valid service port.');
-      const host = chosenDevice.includes(':') ? `[${chosenDevice}]` : chosenDevice;
-      await api(
-        '/api/routes',
-        'PUT',
-        [
-          ...data.routes,
-          {
-            domain: normalized,
-            peerID: selectedPeer.id,
-            upstream: `${protocol}://${host}:${port}`,
-            enabled: true,
-          },
-        ],
-        { 'If-Match': String(data.revision) },
-      );
-      setStep(4);
-      setMessage('Service saved.');
-    } catch (e) {
-      setMessage((e as Error).message);
-    }
-  }
+
+  const settings = draft?.settings;
+  const update = (changes: Partial<Settings>) => {
+    if (draft) setDraft({ ...draft, settings: { ...draft.settings, ...changes } });
+  };
+  const needsAdmin = !!tailnet?.adminRecoveryRequired;
+  const noAdmins = settings?.admins.every((admin) => !admin.trim());
+  const missingDNS = state === 'connected' && tailnet?.magicDNS === false;
+  const missingHTTPS = state === 'connected' && tailnet?.https === false;
+  const [connectionLabel, tone] = connectionStates[state ?? ''] ?? [
+    'Connection status unavailable',
+    'idle',
+  ];
+
   return (
     <>
-      <header>
-        <Link className="brand" href={session?.tailnet ? '/dashboard' : '/'}>
-          ts-egress
-        </Link>
-        {session?.tailnet && (
-          <Button className="secondary" onPress={() => window.location.assign('/dashboard')}>
-            Services
-          </Button>
-        )}
-      </header>
-      <div className="page-heading">
-        <h1>
-          {session?.authenticated
-            ? 'Gateway setup'
-            : session?.claimed
-              ? 'Sign in'
-              : 'Create administrator'}
-        </h1>
-      </div>
-      {!session ? (
-        <p role="status">Loading local console…</p>
-      ) : !session.authenticated ? (
-        <section className="panel padded">
-          <Form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!session.claimed && password !== confirmPassword) {
-                setMessage('Passwords do not match.');
-                return;
-              }
-              setBusy(true);
-              try {
-                await api(
-                  session.claimed ? '/api/setup/login' : '/api/setup/claim',
-                  'POST',
-                  session.claimed ? { password } : { password, setupToken: setupToken.trim() },
-                );
-                setPassword('');
-                setConfirmPassword('');
-                setSetupToken('');
-                setSession(await api<Session>('/api/setup/session'));
-                setMessage('Signed in to the local console.');
-              } catch (e) {
-                setMessage((e as Error).message);
-              } finally {
-                setBusy(false);
-              }
-            }}
-          >
-            {!session.claimed && (
-              <Field
-                label="Setup token"
-                type="password"
-                description="Read setup-token in the state directory. For Docker, run docker compose exec ts-egress cat /data/setup-token"
-                autoComplete="off"
-                isRequired
-                value={setupToken}
-                onChange={setSetupToken}
-              />
-            )}
-            <Field
-              label="Administrator password"
-              type="password"
-              minLength={12}
-              maxLength={72}
-              autoComplete={session.claimed ? 'current-password' : 'new-password'}
-              isRequired
-              value={password}
-              onChange={setPassword}
-            />
-            {!session.claimed && (
-              <Field
-                label="Confirm administrator password"
-                type="password"
-                minLength={12}
-                maxLength={72}
-                autoComplete="new-password"
-                isRequired
-                value={confirmPassword}
-                onChange={setConfirmPassword}
-              />
-            )}
-            <div className="step-actions">
-              <span />
-              <Button type="submit" isDisabled={busy}>
-                {busy ? 'Saving…' : session.claimed ? 'Sign in →' : 'Create administrator →'}
-              </Button>
-            </div>
-          </Form>
-        </section>
-      ) : !status ? (
-        <p role="status">Loading gateway status…</p>
-      ) : !session.tailnet && location.pathname === '/password' ? (
-        <LocalPassword
-          onChanged={() => {
-            initialized.current = false;
-            setStatus(undefined);
-            setSession({ ...session, authenticated: false });
-            setMessage('Password changed. Sign in again.');
-          }}
-        />
-      ) : handoff ? (
-        <section className="panel padded">
-          <h2 ref={heading} tabIndex={-1}>
-            2. Connect to Tailscale
-          </h2>
-          <Status tone={connectionTone}>{connectionLabel}</Status>
-          {ready ? (
-            <p role="status">
-              Opening the private dashboard at <a href={adminURL}>{adminURL}</a>…
-            </p>
-          ) : (
-            <>
-              <p>
-                Service management runs on the gateway's private tailnet dashboard, not this
-                console.
-              </p>
-              <div className="actions">
-                {['error', 'not-connected', 'stopped'].includes(tailnet?.state ?? '') && (
-                  <Button isDisabled={busy} onPress={reconnect}>
-                    Retry connection
-                  </Button>
-                )}
-                {loginURL ? (
-                  <Link className="primary-link" href={loginURL} target="_blank" rel="noreferrer">
-                    Authorize on Tailscale ↗
-                  </Link>
-                ) : waitingForLogin || tailnet?.state === 'connecting' ? (
-                  <span role="status">Preparing Tailscale sign-in link. Please wait…</span>
-                ) : tailnet?.state === 'needs-login' ? (
-                  <Button isDisabled={busy} onPress={signIn}>
-                    Sign in to Tailscale ↗
-                  </Button>
-                ) : null}
-                <Button
-                  className="secondary"
-                  isDisabled={tailnet?.state !== 'connected' || !adminURL}
-                  onPress={() => {
-                    if (adminURL) window.location.assign(adminURL);
-                  }}
-                >
-                  Open private dashboard
-                </Button>
-              </div>
-            </>
-          )}
-          <Notice message={tailnet?.error ?? ''} />
-          <Link href="/password">Change administrator password</Link>
-        </section>
+      {status?.storageWarning && (
+        <p className="warning" role="alert">
+          {status.storageWarning}
+        </p>
+      )}
+      {readError && <Retry error={readError} onRetry={() => setRetry((n) => n + 1)} />}
+      {!status ? (
+        !readError && <p role="status">Loading gateway status…</p>
       ) : (
         <>
-          <div className="wizard-toolbar">
-            <ol className="stepper" aria-label="Setup progress">
-              {stepDefs.map(([n, label], index) => (
-                <li
-                  key={label}
-                  aria-current={step === n ? 'step' : undefined}
-                  className={step > n ? 'complete' : ''}
-                >
-                  <span>{step > n ? '✓' : index + 1}</span>
-                  {label}
-                </li>
-              ))}
-            </ol>
-            {!session.tailnet && (
-              <Button
-                className="secondary"
-                onPress={async () => {
-                  try {
-                    await api('/api/setup/logout', 'POST', {});
-                    initialized.current = false;
-                    setSession({ claimed: true, authenticated: false });
-                    setStatus(undefined);
-                    setStep(1);
-                    setMessage('Signed out.');
-                  } catch (e) {
-                    setMessage((e as Error).message);
-                  }
-                }}
-              >
-                Sign out
-              </Button>
-            )}
-          </div>
-          {step === 1 && (
+          {step === 1 && settings && (
             <section className="panel padded">
               <h2 ref={heading} tabIndex={-1}>
                 1. Configure this gateway
               </h2>
+              {revisionChanged && (
+                <div className="actions">
+                  <p role="alert">Gateway settings changed.</p>
+                  <Button
+                    className="secondary"
+                    isDisabled={busy || !!readError}
+                    onPress={() => {
+                      setDraft(newDraft(status));
+                      setMessage('');
+                    }}
+                  >
+                    Reload and discard edits
+                  </Button>
+                </div>
+              )}
               <Form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void save(status?.settings.connect ?? false, true);
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void save(status.settings.connect);
                 }}
               >
                 <Field
                   label="Tailnet device name"
-                  value={draft.hostname}
-                  onChange={(hostname) => setDraft({ ...draft, hostname })}
-                  isDisabled={status?.settings.connect}
+                  value={settings.hostname}
+                  onChange={(hostname) => update({ hostname })}
+                  isDisabled={busy || status.settings.connect}
                   isRequired
-                  pattern="[a-z0-9-]{1,63}"
+                  pattern="[a-z0-9](?:(?:[a-z0-9]|-){0,61}[a-z0-9])?"
                 />
                 <Field
                   label="Tailscale administrators"
-                  description="Optional. Leave empty and the Tailscale account that authorizes this gateway becomes its administrator. A tagged gateway has no owning account, so list login names here."
-                  isDisabled={session.tailnet && status.settings.connect}
-                  value={draft.admins.join(',')}
-                  onChange={(value) => {
-                    if (value.trim()) setAllowAllTailnetUsers(false);
-                    setDraft({ ...draft, admins: value.split(',') });
-                  }}
+                  description="Separate logins with commas. Leave empty to use the account that authorizes this gateway. Tagged gateways need an administrator."
+                  value={settings.admins.join(',')}
+                  isDisabled={busy}
+                  onChange={(value) =>
+                    update({
+                      admins: value.split(','),
+                      openAccess: value.trim() ? false : settings.openAccess,
+                    })
+                  }
                 />
-                {draft.admins.every((admin) => !admin.trim()) && (
-                  <div className="settings-extra">
-                    <Check isSelected={allowAllTailnetUsers} onChange={setAllowAllTailnetUsers}>
+                {noAdmins && (
+                  <>
+                    <Check
+                      isSelected={!!settings.openAccess}
+                      isDisabled={busy}
+                      onChange={(openAccess) => update({ openAccess })}
+                    >
                       Allow all untagged tailnet users to administer this gateway
                     </Check>
-                    {allowAllTailnetUsers && (
+                    {settings.openAccess ? (
                       <p className="warning" role="alert">
-                        Open access gives every untagged user on your tailnet full gateway
-                        administration, including publishing services and changing administrator
-                        access. Only enable this if that is intentional.
+                        Every untagged user on this tailnet gets full gateway administration,
+                        including publishing services and changing administrator access.
                       </p>
+                    ) : (
+                      needsAdmin && (
+                        <p className="warning" role="alert">
+                          This gateway has no owner. Enter an administrator login.
+                        </p>
+                      )
                     )}
-                  </div>
-                )}
-                {session.tailnet && status.settings.connect && (
-                  <Link href="/settings">Change administrators in Settings</Link>
+                  </>
                 )}
                 <Field
                   label="Initial ACME registration email"
-                  description="Locked after connection setup. Does not update an existing ACME account."
-                  isDisabled={status.settings.connect}
+                  description="You can’t change this here after connecting."
+                  isDisabled={busy || status.settings.connect}
                   isRequired
                   type="email"
-                  value={draft.email}
-                  onChange={(email) => setDraft({ ...draft, email })}
+                  value={settings.email}
+                  onChange={(email) => update({ email })}
                 />
                 <Check
-                  isSelected={draft.acceptTerms}
-                  onChange={(acceptTerms) => setDraft({ ...draft, acceptTerms })}
+                  isSelected={settings.acceptTerms}
+                  isDisabled={busy}
+                  onChange={(acceptTerms) => update({ acceptTerms })}
                 >
                   I accept the Let's Encrypt subscriber agreement.
                 </Check>
                 <Link href="https://letsencrypt.org/repository/" target="_blank" rel="noreferrer">
                   Read the subscriber agreement ↗
                 </Link>
-                <div className="step-actions">
-                  <span />
-                  <Button type="submit" isDisabled={busy || !status || !draft.acceptTerms}>
-                    {busy ? 'Saving…' : preconfigured ? 'Save settings' : 'Save & continue →'}
+                <div className="actions">
+                  <Button
+                    type="submit"
+                    isDisabled={
+                      busy ||
+                      !!readError ||
+                      revisionChanged ||
+                      !settings.acceptTerms ||
+                      (needsAdmin && noAdmins && !settings.openAccess)
+                    }
+                  >
+                    {busy
+                      ? 'Saving…'
+                      : settings.openAccess && !status.settings.openAccess
+                        ? 'Allow all untagged users and continue'
+                        : 'Save & continue →'}
                   </Button>
                 </div>
               </Form>
-              {session.tailnet && status.settings.connect && (
-                <section className="settings-extra">
-                  <Check isSelected={geolocationEnabled} onChange={saveGeolocation}>
-                    Send selected public visitor IPs to ipwho.is for country lookup
-                  </Check>
-                </section>
-              )}
-              {!session.tailnet && <Link href="/password">Change administrator password</Link>}
             </section>
           )}
           {step === 2 && (
             <section className="panel padded">
               <h2 ref={heading} tabIndex={-1}>
-                2. Connect to Tailscale
+                {sealed ? 'Tailscale connection' : '2. Connect to Tailscale'}
               </h2>
-              <Status tone={connectionTone}>{connectionLabel}</Status>
-              {!ready && (
-                <ul>
-                  {[
-                    ['MagicDNS enabled', tailnet?.magicDNS],
-                    ['Tailnet HTTPS enabled', tailnet?.https],
-                    ['Public certificate terms accepted', status?.settings.acceptTerms],
-                  ]
-                    .filter(([, ok]) => !ok)
-                    .map(([label]) => (
-                      <li key={String(label)}>{label}</li>
-                    ))}
-                </ul>
-              )}
+              {!readError && <Status tone={tone}>{connectionLabel}</Status>}
               {tailnet?.error && (
                 <p className="error" role="alert">
                   {tailnet.error}
                 </p>
               )}
-              {(!tailnet?.magicDNS || !tailnet?.https) && (
+              {needsAdmin && (
+                <p className="warning" role="alert">
+                  No administrator can access the private dashboard.{' '}
+                  {sealed ? (
+                    <>
+                      Stop the gateway and run offline recovery with{' '}
+                      <code>-recover-admin -recover-admins you@example.com</code>. Use your
+                      Tailscale login and the existing state directory.
+                    </>
+                  ) : (
+                    'Go back and enter a Tailscale administrator login.'
+                  )}
+                </p>
+              )}
+              {state === 'needs-approval' && (
                 <p>
-                  Enable MagicDNS and HTTPS in{' '}
+                  Ask an administrator to approve this gateway in the{' '}
+                  <Link
+                    href="https://login.tailscale.com/admin/machines"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Tailscale device list
+                  </Link>
+                  .
+                </p>
+              )}
+              {(missingDNS || missingHTTPS) && (
+                <p>
+                  Enable{' '}
+                  {missingDNS && missingHTTPS
+                    ? 'MagicDNS and HTTPS'
+                    : missingDNS
+                      ? 'MagicDNS'
+                      : 'HTTPS'}{' '}
+                  in{' '}
                   <Link
                     href="https://login.tailscale.com/admin/dns"
                     target="_blank"
@@ -605,228 +548,101 @@ export function Setup() {
                   .
                 </p>
               )}
-              <div className="step-actions">
-                {preconfigured ? (
-                  <Button className="secondary" onPress={() => setStep(1)}>
-                    Gateway settings
-                  </Button>
-                ) : (
-                  <Button className="secondary" onPress={() => setStep(1)}>
+              {adminURL && (
+                <>
+                  <p>Open this URL on a device connected to the gateway’s tailnet.</p>
+                  <p className="upstream">
+                    <code>{adminURL}</code>
+                  </p>
+                </>
+              )}
+              <div className="actions">
+                {!sealed && (
+                  <Button
+                    className="secondary"
+                    isDisabled={busy}
+                    onPress={() => {
+                      // The first tailnet binding can advance the revision while
+                      // waiting for an administrator. No form is open in this step.
+                      if (needsAdmin) setDraft(newDraft(status));
+                      setStep(1);
+                      setMessage('');
+                    }}
+                  >
                     ← Back
                   </Button>
                 )}
-                <div className="actions">
-                  {!status?.settings.connect ? (
-                    <Button isDisabled={busy || !status} onPress={() => save(true)}>
+                {!readError &&
+                  (!status.settings.connect ? (
+                    <Button isDisabled={busy} onPress={() => save(true)}>
                       Connect to Tailscale →
                     </Button>
-                  ) : !session.tailnet &&
-                    ['error', 'not-connected', 'stopped'].includes(tailnet?.state ?? '') ? (
-                    <Button isDisabled={busy} onPress={reconnect}>
-                      Retry connection
-                    </Button>
+                  ) : adminURL ? (
+                    <Link className="primary-link" href={adminURL} target="_blank" rel="noreferrer">
+                      Open private dashboard
+                    </Link>
                   ) : loginURL ? (
                     <Link className="primary-link" href={loginURL} target="_blank" rel="noreferrer">
                       Authorize on Tailscale ↗
                     </Link>
-                  ) : waitingForLogin || tailnet?.state === 'connecting' ? (
+                  ) : waitingForLogin ? (
                     <span role="status">Preparing Tailscale sign-in link. Please wait…</span>
-                  ) : tailnet?.state === 'needs-login' ? (
-                    <Button isDisabled={busy} onPress={signIn}>
-                      Sign in to Tailscale ↗
+                  ) : needsLogin ? (
+                    <Button isDisabled={busy} onPress={() => connect(true)}>
+                      {state === 'wrong-tailnet'
+                        ? 'Sign in to original tailnet'
+                        : 'Sign in to Tailscale ↗'}
                     </Button>
-                  ) : !ready ? (
-                    <span>Waiting for tailnet readiness…</span>
-                  ) : null}
-                  {session.tailnet &&
-                    status?.settings.connect &&
-                    tailnet?.state === 'connected' && (
-                      <Confirm
-                        destructive
-                        label="Log out of Tailscale"
-                        title="Log out of Tailscale?"
-                        isDisabled={busy}
-                        onConfirm={async () => {
-                          setBusy(true);
-                          try {
-                            await api('/api/setup/tailscale/logout', 'POST', {});
-                            setLoggedOut(true);
-                          } catch (e) {
-                            setMessage((e as Error).message);
-                          } finally {
-                            setBusy(false);
-                          }
-                        }}
-                      >
-                        This is a hard logout. This dashboard becomes unreachable over Tailscale —
-                        including for you — and published services stop until you sign back in from
-                        the gateway's local console.
-                      </Confirm>
-                    )}
-                  <Button isDisabled={!ready} onPress={() => setStep(preconfigured ? 4 : 3)}>
-                    Continue →
-                  </Button>
-                </div>
-              </div>
-            </section>
-          )}
-          {step === 3 && !preconfigured && (
-            <section className="panel padded">
-              <h2 ref={heading} tabIndex={-1}>
-                3. Publish a service
-              </h2>
-              <p>Point the domain’s DNS records to this host and allow inbound TCP 80/443.</p>
-              <Field
-                label="Public domain"
-                placeholder="app.example.com"
-                value={domain}
-                onChange={setDomain}
-                isRequired
-              />
-              <label className="native-field">
-                Tailnet device
-                <select
-                  value={selectedPeer ? chosenDevice : ''}
-                  onChange={(e) => {
-                    setDevice(e.target.value);
-                    setDeviceID(peers.find((p) => (p.name || p.ips[0]) === e.target.value)?.id);
-                  }}
-                >
-                  <option value="" disabled>
-                    Choose a device
-                  </option>
-
-                  {peers.map((peer) => (
-                    <option key={peer.name || peer.ips[0]} value={peer.name || peer.ips[0]}>
-                      {peer.name || peer.ips[0]} · {peer.online ? 'online' : 'offline'}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="device-details">
-                <span>
-                  {selectedPeer
-                    ? selectedPeer.ips.join(' · ')
-                    : device
-                      ? 'Device changed or unavailable. Verify your selection.'
-                      : peers.length
-                        ? ''
-                        : 'No devices found.'}
-                </span>
-                <Button className="secondary" isDisabled={refreshing} onPress={refreshDevices}>
-                  {refreshing ? 'Refreshing…' : 'Refresh devices'}
-                </Button>
-              </div>
-              <Field
-                label="Service port"
-                type="number"
-                min={1}
-                max={65535}
-                value={port}
-                onChange={setPort}
-                isRequired
-              />
-              <label className="native-field">
-                Backend protocol
-                <select value={protocol} onChange={(e) => setProtocol(e.target.value)}>
-                  <option value="http">HTTP over WireGuard</option>
-                  <option value="https">HTTPS (verified certificate)</option>
-                </select>
-              </label>
-              <div className="step-actions">
-                <Button className="secondary" onPress={() => setStep(2)}>
-                  ← Back
-                </Button>
-                <div className="actions">
-                  <Link href="/dashboard">Skip to route manager</Link>
-                  <Confirm
-                    label="Publish & finish →"
-                    title="Make this service public?"
-                    isDisabled={
-                      !selectedPeer ||
-                      !domain.trim() ||
-                      !/^\d+$/.test(port) ||
-                      Number(port) < 1 ||
-                      Number(port) > 65535 ||
-                      !status?.settings.acceptTerms
-                    }
-                    onConfirm={publish}
-                  >
-                    Anyone on the internet will be able to access {domain}. Protect sensitive
-                    applications with their own authentication.
-                  </Confirm>
-                </div>
-              </div>
-            </section>
-          )}
-          {step === 4 && (
-            <section className="panel padded">
-              <h2 ref={heading} tabIndex={-1}>
-                Service configured
-              </h2>
-              {domain ? (
-                <p>
-                  <strong>{domain}</strong> → {protocol}://{chosenDevice}:{port}
-                </p>
-              ) : (
-                <p>A service is already configured; publishing is skipped.</p>
-              )}
-              {domain && (
-                <p>
-                  Certificate pending the first HTTPS connection. Public availability has not been
-                  checked.
-                </p>
-              )}
-              <div className="step-actions">
-                {preconfigured && (
-                  <Button className="secondary" onPress={() => setStep(1)}>
-                    Gateway settings
-                  </Button>
-                )}
-                {!preconfigured && (
-                  <Button
-                    className="secondary"
-                    onPress={() => {
-                      setDomain('');
-                      setStep(3);
-                    }}
-                  >
-                    ← Add another service
-                  </Button>
-                )}
-                <Link className="primary-link" href="/dashboard">
-                  Services →
-                </Link>
+                  ) : ['error', 'not-connected', 'stopped'].includes(state ?? '') ? (
+                    <Button isDisabled={busy} onPress={() => connect(false)}>
+                      Retry connection
+                    </Button>
+                  ) : null)}
               </div>
             </section>
           )}
         </>
       )}
-      {loggedOut && <LoggedOut />}
-      <Notice message={message} />
+      <Notice message={message === status?.storageWarning ? '' : message} />
+      <Link href="/password">Change administrator password</Link>
     </>
   );
 }
 
-function LocalPassword({ onChanged }: { onChanged: () => void }) {
+const connectionStates: Record<string, [string, 'ok' | 'warn' | 'error' | 'idle']> = {
+  'not-connected': ['Not connected', 'idle'],
+  stopped: ['Stopped', 'idle'],
+  connecting: ['Connecting…', 'warn'],
+  'needs-login': ['Signed out of Tailscale', 'warn'],
+  'needs-approval': ['Waiting for device approval', 'warn'],
+  'wrong-tailnet': ['Wrong tailnet', 'error'],
+  connected: ['Connected to Tailscale', 'ok'],
+  error: ['Connection error', 'error'],
+};
+
+function LocalPassword({ signedOut }: { signedOut: SignedOut }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   return (
     <section className="panel padded">
-      <h2>Change administrator password</h2>
       <Form
         onSubmit={async (event) => {
           event.preventDefault();
           const values = new FormData(event.currentTarget);
+          const next = String(values.get('next'));
+          const issue = passwordIssue(next);
+          if (issue) {
+            setError(issue);
+            return;
+          }
           setBusy(true);
           try {
-            await api('/api/setup/password', 'POST', {
-              current: values.get('current'),
-              next: values.get('next'),
-            });
-            onChanged();
+            await api('/api/setup/password', 'POST', { current: values.get('current'), next });
+            signedOut('Password changed. Sign in again.');
           } catch (e) {
-            setError((e as Error).message);
+            if (e instanceof AppliedError) signedOut(e.message + ' Sign in with the new password.');
+            else if (e instanceof SessionExpiredError) signedOut('Session expired. Sign in again.');
+            else setError((e as Error).message);
           } finally {
             setBusy(false);
           }
@@ -843,8 +659,7 @@ function LocalPassword({ onChanged }: { onChanged: () => void }) {
           label="New password"
           name="next"
           type="password"
-          minLength={12}
-          maxLength={72}
+          description="12–72 UTF-8 bytes"
           autoComplete="new-password"
           isRequired
         />
