@@ -18,6 +18,8 @@
 - Offline recovery can replace the administrator list. [Key recovery instructions](SECURITY.md#keys-and-recovery) cover lost devices, exposed state and certificate replacement.
 - The console distinguishes device approval, missing administrators and sign-in to the wrong tailnet. It keeps local sign-out available when you open the private dashboard.
 - A [storage warning](SECURITY.md#storage-warnings) identifies changes that took effect but might not survive a restart. Invalid recovery options fail before the gateway starts.
+- The [backup helper](docs/operations.md#backup-and-recovery) checks the stopped volume and writes a manifest alongside the archive. Keep both files for restore.
+- Release downloads include a Compose file pinned to the verified image digest. The repository template still uses the version tag.
 
 ### Dashboard
 
@@ -25,6 +27,7 @@
 - Changes to public access require review. Saving an old draft cannot silently replace a newer configuration.
 - Client controls show address range blocks. Turning off country lookup cancels outstanding requests and clears cached results.
 - IP blocks and changes to public HTTPS require confirmation against current settings. The dashboard clears privileged views when it receives an access denial.
+- Gateway Basic authentication consumes the `Authorization` header. The service editor warns when an app would lose its own credentials.
 
 ## v0.2.3
 
